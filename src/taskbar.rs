@@ -871,8 +871,8 @@ mod imp {
                     brand_idx: 1,
                     short_label: "Codex",
                     pct: self.data.codex,
-                    brand_col_dark: (100, 204, 189),
-                    brand_col_light: (15, 150, 117),
+                    brand_col_dark: (226, 232, 240),
+                    brand_col_light: (24, 30, 41),
                 });
             }
             if self.config.show_antigravity {
@@ -880,8 +880,8 @@ mod imp {
                     brand_idx: 2,
                     short_label: "AG",
                     pct: self.data.antigravity,
-                    brand_col_dark: (126, 165, 255),
-                    brand_col_light: (46, 102, 229),
+                    brand_col_dark: (92, 155, 255),
+                    brand_col_light: (37, 99, 235),
                 });
             }
             if self.config.show_today_cost {

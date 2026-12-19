@@ -10,9 +10,9 @@
     },
     codex: {
       label: 'Codex',
-      color: '#10a37f',
-      bg: '#eaf7f3',
-      svg: '<path fill="#10a37f" fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>'
+      color: '#111827',
+      bg: '#f1f3f6',
+      svg: '<path fill="#111827" fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>'
     },
     dsh: {
       label: 'DSH',
@@ -29,8 +29,8 @@
     antigravity: {
       label: 'Antigravity',
       color: '#3186ff',
-      bg: '#edf4ff',
-      svg: '<path fill="url(#agGrad)" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>'
+      bg: '#eef4ff',
+      svg: '<g clip-path="url(#agClip)"><rect width="24" height="24" fill="#3186ff"/><rect width="24" height="24" fill="url(#agGreen)"/><rect width="24" height="24" fill="url(#agYellow)"/><rect width="24" height="24" fill="url(#agRed)"/></g>'
     }
   };
 
@@ -68,6 +68,8 @@
     status: null,
     tray: null,
     taskbarConfig: null,
+    update: null,
+    verFeedbackTimer: null,
     reqSeq: 0
   };
 
@@ -279,8 +281,9 @@
       const wins = p.windows.slice(0, 2).map(w => {
         const rem = Number(w.remaining_pct || 0);
         const tone = meterTone(key, rem);
+        const pctCls = tone === 'danger' ? 'win-pct danger' : (tone === 'warn' ? 'win-pct warn' : 'win-pct');
         return `<div class="win-row">
-          <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="win-pct">剩 ${rem.toFixed(0)}%</span></div>
+          <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="${pctCls}">剩 ${rem.toFixed(0)}%</span></div>
           <div class="meter ${tone}"><i style="width:${Math.max(0, Math.min(100, rem)).toFixed(1)}%"></i></div>
         </div>`;
       }).join('');
@@ -656,9 +659,10 @@
       const wins = p.windows.map(w => {
         const rem = Number(w.remaining_pct || 0);
         const tone = meterTone(key, rem);
+        const pctCls = tone === 'danger' ? 'win-pct danger' : (tone === 'warn' ? 'win-pct warn' : 'win-pct');
         const cd = fmtCountdown(w.reset_at_ms);
         return `<div class="win-row">
-          <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="win-pct">剩 ${rem.toFixed(1)}%</span></div>
+          <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="${pctCls}">剩 ${rem.toFixed(1)}%</span></div>
           <div class="meter ${tone}"><i style="width:${Math.max(0, Math.min(100, rem)).toFixed(1)}%"></i></div>
           <div class="limit-reset">${esc(cd || '已用 ' + Number(w.used_pct || 0).toFixed(1) + '%')}</div>
         </div>`;
@@ -775,9 +779,9 @@
       return v !== null ? v : minOf(p.windows);
     };
     const items = [];
-    if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: pickRem('claude'), col: '#e08b66' });
-    if (cfg.show_codex) items.push({ type: 'q', key: 'codex', short: 'Codex', pct: pickRem('codex'), col: '#64ccbd' });
-    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'AG', pct: pickRem('antigravity'), col: '#7ea5ff' });
+    if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: pickRem('claude'), col: '#d97757' });
+    if (cfg.show_codex) items.push({ type: 'q', key: 'codex', short: 'Codex', pct: pickRem('codex'), col: '#e2e8f0' });
+    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'AG', pct: pickRem('antigravity'), col: '#5c9bff' });
     if (cfg.show_today_cost) items.push({ type: 's', label: '今日', value: fmtCny(tray.today_cost_usd || 0) });
     if (cfg.show_today_tokens) items.push({ type: 's', label: '用量', value: fmtTokens(tray.today_tokens || 0) });
     if (cfg.show_speed) {
@@ -831,6 +835,91 @@
 
   window.__syncTaskbarConfig = () => {
     if (state.view === 'taskbar') loadTaskbar();
+  };
+
+  function renderUpdateStatus(u, fromManualCheck) {
+    if (!u) return;
+    state.update = u;
+    const verBtn = el('versionCheckBtn');
+    const banner = el('updateBanner');
+    const title = el('updateTitle');
+    const notes = el('updateNotes');
+    const applyBtn = el('updateApplyBtn');
+    const notesBtn = el('updateNotesBtn');
+    const ignoreBtn = el('updateIgnoreBtn');
+
+    const curVer = 'v' + (u.current_version || '0.1.0');
+    const isIgnored = u.status === 'available' && u.ignored_version && u.ignored_version === u.latest_version;
+    const showBanner =
+      (u.status === 'available' && !isIgnored) ||
+      u.status === 'downloading' ||
+      u.status === 'applying' ||
+      u.status === 'restarting' ||
+      u.status === 'error';
+
+    if (verBtn) {
+      verBtn.classList.toggle('has-update', u.status === 'available');
+      if (u.status === 'checking') {
+        verBtn.textContent = '检查中…';
+      } else if (u.status === 'available' && u.latest_version) {
+        verBtn.textContent = '新版本 v' + u.latest_version;
+      } else if (fromManualCheck && u.status === 'up_to_date') {
+        verBtn.textContent = '已是最新 ' + curVer;
+        clearTimeout(state.verFeedbackTimer);
+        state.verFeedbackTimer = setTimeout(() => {
+          if (state.update && state.update.status === 'up_to_date') verBtn.textContent = curVer;
+        }, 2600);
+      } else {
+        verBtn.textContent = curVer;
+      }
+    }
+
+    if (!banner) return;
+    banner.hidden = !showBanner;
+    if (!showBanner) return;
+
+    banner.classList.toggle('error', u.status === 'error');
+    const latest = u.latest_version ? 'v' + u.latest_version : '';
+    if (u.status === 'error') {
+      title.textContent = '更新失败';
+      notes.textContent = u.message || '请稍后重试或前往发布页下载';
+      applyBtn.disabled = false;
+      applyBtn.textContent = u.download_url && u.can_self_update ? '重试更新' : '重试检查';
+      notesBtn.hidden = !u.release_url;
+      ignoreBtn.hidden = false;
+      return;
+    }
+
+    title.textContent = '发现新版本 ' + latest;
+    notes.textContent = u.release_notes || '包含性能优化与问题修复，更新不丢失本地数据';
+    notesBtn.hidden = !u.release_url;
+
+    if (u.status === 'downloading') {
+      applyBtn.disabled = true;
+      applyBtn.textContent = '正在下载并校验…';
+      ignoreBtn.hidden = true;
+    } else if (u.status === 'applying') {
+      applyBtn.disabled = true;
+      applyBtn.textContent = '正在替换程序…';
+      ignoreBtn.hidden = true;
+    } else if (u.status === 'restarting') {
+      applyBtn.disabled = true;
+      applyBtn.textContent = '正在重启新版…';
+      ignoreBtn.hidden = true;
+    } else {
+      applyBtn.disabled = false;
+      applyBtn.textContent = u.can_self_update ? '立即更新' : '前往下载页';
+      ignoreBtn.hidden = false;
+    }
+  }
+
+  async function loadUpdateStatus(fromManual) {
+    const u = await apiGet('/api/update/status').catch(() => null);
+    if (u) renderUpdateStatus(u, fromManual);
+  }
+
+  window.__syncUpdateStatus = () => {
+    loadUpdateStatus(false);
   };
 
   async function loadTaskbar() {
@@ -998,6 +1087,50 @@
     btn.addEventListener('click', () => saveTaskbarConfig({ font_scale: btn.getAttribute('data-font') }));
   });
 
+  if (el('versionCheckBtn')) {
+    el('versionCheckBtn').addEventListener('click', async () => {
+      const res = await apiPost('/api/update/check').catch(() => null);
+      if (res && res.update) renderUpdateStatus(res.update, true);
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, 400));
+        const u = await apiGet('/api/update/status').catch(() => null);
+        if (!u) break;
+        renderUpdateStatus(u, true);
+        if (u.status !== 'checking') break;
+      }
+    });
+  }
+  if (el('updateApplyBtn')) {
+    el('updateApplyBtn').addEventListener('click', async () => {
+      const u = state.update;
+      if (!u) return;
+      if (u.status === 'error' && (!u.download_url || !u.can_self_update)) {
+        const res = await apiPost('/api/update/check').catch(() => null);
+        if (res && res.update) renderUpdateStatus(res.update, true);
+        return;
+      }
+      if (!u.can_self_update) {
+        await apiPost('/api/update/open').catch(() => {});
+        return;
+      }
+      const res = await apiPost('/api/update/apply').catch(() => null);
+      if (res && res.update) renderUpdateStatus(res.update, false);
+    });
+  }
+  if (el('updateNotesBtn')) {
+    el('updateNotesBtn').addEventListener('click', () => {
+      apiPost('/api/update/open').catch(() => {});
+    });
+  }
+  if (el('updateIgnoreBtn')) {
+    el('updateIgnoreBtn').addEventListener('click', async () => {
+      const u = await apiPost('/api/update/ignore').catch(() => null);
+      if (u) renderUpdateStatus(u, false);
+      else if (el('updateBanner')) el('updateBanner').hidden = true;
+    });
+  }
+
+  loadUpdateStatus(false);
   loadOverview().then(() => {
     if (state.status && state.status.scanning) {
       const poll = setInterval(async () => {

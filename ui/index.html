@@ -9,12 +9,24 @@
 <body>
   <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
     <defs>
-      <linearGradient id="agGrad" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="#3186ff"/>
-        <stop offset="45%" stop-color="#00b95c"/>
-        <stop offset="78%" stop-color="#fbbc04"/>
-        <stop offset="100%" stop-color="#fc413d"/>
-      </linearGradient>
+      <clipPath id="agClip" clipPathUnits="userSpaceOnUse">
+        <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>
+      </clipPath>
+      <radialGradient id="agGreen" cx="25%" cy="38%" r="44%">
+        <stop offset="0%" stop-color="#34a853"/>
+        <stop offset="56%" stop-color="#34a853" stop-opacity="0.78"/>
+        <stop offset="100%" stop-color="#34a853" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="agYellow" cx="40%" cy="12%" r="36%">
+        <stop offset="0%" stop-color="#fbbc04"/>
+        <stop offset="54%" stop-color="#fbbc04" stop-opacity="0.86"/>
+        <stop offset="100%" stop-color="#fbbc04" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="agRed" cx="68%" cy="22%" r="46%">
+        <stop offset="0%" stop-color="#ea4335"/>
+        <stop offset="52%" stop-color="#ea4335" stop-opacity="0.86"/>
+        <stop offset="100%" stop-color="#ea4335" stop-opacity="0"/>
+      </radialGradient>
     </defs>
   </svg>
   <div class="app-frame">
@@ -54,6 +66,9 @@
           <span>任务栏</span>
         </button>
       </nav>
+      <div class="sidebar-ver">
+        <button type="button" class="ver-btn" id="versionCheckBtn" title="点击检查新版本">v0.1.0</button>
+      </div>
     </aside>
 
     <div class="content-pane">
@@ -70,6 +85,18 @@
       </header>
 
       <main class="stage-body">
+        <div class="update-banner" id="updateBanner" hidden>
+          <div class="update-main">
+            <span class="update-dot" aria-hidden="true"></span>
+            <strong class="update-title" id="updateTitle">发现新版本</strong>
+            <span class="update-notes" id="updateNotes"></span>
+          </div>
+          <div class="update-actions">
+            <button type="button" class="side-act primary auto" id="updateApplyBtn">立即更新</button>
+            <button type="button" class="side-act auto" id="updateNotesBtn">查看说明</button>
+            <button type="button" class="link-btn" id="updateIgnoreBtn">忽略</button>
+          </div>
+        </div>
         <section id="view-overview" class="view active" aria-label="用量概览">
           <div class="hero-grid" id="heroGrid"></div>
 

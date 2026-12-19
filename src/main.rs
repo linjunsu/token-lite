@@ -9,6 +9,7 @@ mod pricing;
 mod proto;
 mod server;
 mod taskbar;
+mod updater;
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -435,6 +436,7 @@ enum UserEvent {
     UpdateTaskbarData,
     ApplyTaskbarConfig(taskbar::TaskbarConfig),
     NotifyUiTaskbarSync,
+    NotifyUiUpdate,
     SyncTaskbarPos,
     ToggleTaskbar,
     UpdateTray(String),
@@ -448,6 +450,7 @@ struct CliArgs {
     fetch_limits: bool,
     no_gui: bool,
     no_scan: bool,
+    after_update: bool,
     data_dir: Option<PathBuf>,
     port: u16,
     out_path: Option<PathBuf>,
@@ -459,6 +462,7 @@ fn parse_args() -> CliArgs {
         fetch_limits: false,
         no_gui: false,
         no_scan: false,
+        after_update: false,
         data_dir: None,
         port: DEFAULT_PORT,
         out_path: None,
@@ -470,6 +474,7 @@ fn parse_args() -> CliArgs {
             "--fetch-limits" => out.fetch_limits = true,
             "--no-gui" => out.no_gui = true,
             "--no-scan" => out.no_scan = true,
+            "--after-update" => out.after_update = true,
             "--data-dir" => {
                 if let Some(v) = args.next() {
                     out.data_dir = Some(PathBuf::from(v));
@@ -507,9 +512,12 @@ struct AppState {
     db_path: PathBuf,
     scanning: AtomicBool,
     limits_refreshing: AtomicBool,
+    update_checking: AtomicBool,
+    update_applying: AtomicBool,
     dock_visible: AtomicBool,
     dock_side: Mutex<&'static str>,
     taskbar_config: Mutex<taskbar::TaskbarConfig>,
+    update_state: Mutex<updater::UpdateStatus>,
     last_error: Mutex<Option<String>>,
     last_stats: Mutex<Option<parsers::ScanStats>>,
     notify_show: Arc<dyn Fn() + Send + Sync>,
@@ -520,6 +528,7 @@ struct AppState {
     notify_taskbar_data: Arc<dyn Fn() + Send + Sync>,
     notify_taskbar_config: Arc<dyn Fn(taskbar::TaskbarConfig) + Send + Sync>,
     notify_toggle_taskbar: Arc<dyn Fn() + Send + Sync>,
+    notify_update_ui: Arc<dyn Fn() + Send + Sync>,
     notify_tray: Arc<dyn Fn(String) + Send + Sync>,
     notify_quit: Arc<dyn Fn() + Send + Sync>,
 }
@@ -584,6 +593,129 @@ impl AppState {
         });
         true
     }
+
+    fn trigger_update_check(self: &Arc<Self>, manual: bool) -> bool {
+        if self.update_applying.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.update_checking.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if manual {
+            let mut u = self.update_state.lock().unwrap();
+            u.status = "checking".to_string();
+            u.message = None;
+            u.ignored_version = None;
+            if let Ok(conn) = self.open_conn() {
+                let _ = db::set_meta(&conn, "ignored_update_version", "");
+            }
+            drop(u);
+            (self.notify_update_ui)();
+        }
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let res = updater::fetch_latest_release(None);
+            let now = updater::now_ms();
+            let mut u = st.update_state.lock().unwrap();
+            u.checked_at_ms = Some(now);
+            match res {
+                Ok(info) => {
+                    u.latest_version = Some(info.version.clone());
+                    u.release_url = Some(info.release_url);
+                    u.download_url = Some(info.download_url);
+                    u.checksum_url = Some(info.checksum_url);
+                    u.release_notes = Some(info.release_notes);
+                    u.published_at = info.published_at;
+                    u.asset_size = info.asset_size;
+                    u.message = None;
+                    if updater::is_newer_version(&u.current_version, &info.version) {
+                        u.status = "available".to_string();
+                    } else {
+                        u.status = "up_to_date".to_string();
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        u.status = "error".to_string();
+                        u.message = Some(err.to_string());
+                    } else if u.status == "checking" {
+                        u.status = "idle".to_string();
+                    }
+                }
+            }
+            drop(u);
+            st.update_checking.store(false, Ordering::SeqCst);
+            (st.notify_update_ui)();
+        });
+        true
+    }
+
+    fn trigger_update_apply(self: &Arc<Self>) -> Result<(), String> {
+        let (dl_url, cs_url, can_self) = {
+            let u = self.update_state.lock().unwrap();
+            if u.status != "available" && u.status != "error" {
+                return Err("当前没有可安装的更新".to_string());
+            }
+            let Some(dl) = u.download_url.clone() else {
+                return Err("缺少新版下载地址".to_string());
+            };
+            let Some(cs) = u.checksum_url.clone() else {
+                return Err("缺少 SHA-256 校验文件地址".to_string());
+            };
+            (dl, cs, u.can_self_update)
+        };
+        if !can_self {
+            return Err("当前程序目录无写入权限，请点击前往下载页手动替换".to_string());
+        }
+        if self.update_applying.swap(true, Ordering::SeqCst) {
+            return Err("正在更新中，请稍候".to_string());
+        }
+        {
+            let mut u = self.update_state.lock().unwrap();
+            u.status = "downloading".to_string();
+            u.message = None;
+        }
+        (self.notify_update_ui)();
+
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<()> {
+                let exe_path = std::env::current_exe()?;
+                let (staged_new, _) = updater::staged_paths_for(&exe_path);
+                updater::download_and_verify(&dl_url, &cs_url, &staged_new)?;
+                {
+                    let mut u = st.update_state.lock().unwrap();
+                    u.status = "applying".to_string();
+                }
+                (st.notify_update_ui)();
+                updater::swap_binary_atomically(&exe_path, &staged_new)?;
+                {
+                    let mut u = st.update_state.lock().unwrap();
+                    u.status = "restarting".to_string();
+                }
+                (st.notify_update_ui)();
+                updater::spawn_updated_exe(&exe_path)?;
+                Ok(())
+            })();
+
+            match res {
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(250));
+                    (st.notify_quit)();
+                }
+                Err(err) => {
+                    {
+                        let mut u = st.update_state.lock().unwrap();
+                        u.status = "error".to_string();
+                        u.message = Some(err.to_string());
+                    }
+                    st.update_applying.store(false, Ordering::SeqCst);
+                    (st.notify_update_ui)();
+                }
+            }
+        });
+        Ok(())
+    }
 }
 
 fn format_compact_tokens(n: u64) -> String {
@@ -620,6 +752,7 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             let stats = st.last_stats.lock().unwrap().clone();
             let tb_enabled = st.taskbar_config.lock().unwrap().enabled;
             server::Response::json(&json!({
+                "version": updater::CURRENT_VERSION,
                 "scanning": st.scanning.load(Ordering::SeqCst),
                 "limits_refreshing": st.limits_refreshing.load(Ordering::SeqCst),
                 "dock_visible": st.dock_visible.load(Ordering::SeqCst),
@@ -793,6 +926,47 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
                 server::Response::err(400, "missing x/y")
             }
         }
+        ("GET", "/api/update/status") => {
+            let u = st.update_state.lock().unwrap().clone();
+            server::Response::json(&u)
+        }
+        ("POST", "/api/update/check") => {
+            let started = st.trigger_update_check(true);
+            let u = st.update_state.lock().unwrap().clone();
+            server::Response::json(&json!({ "started": started, "update": u }))
+        }
+        ("POST", "/api/update/apply") => match st.trigger_update_apply() {
+            Ok(()) => {
+                let u = st.update_state.lock().unwrap().clone();
+                server::Response::json(&json!({ "ok": true, "update": u }))
+            }
+            Err(msg) => server::Response::err(400, &msg),
+        },
+        ("POST", "/api/update/ignore") => {
+            let mut u = st.update_state.lock().unwrap();
+            if let Some(v) = u.latest_version.clone() {
+                u.ignored_version = Some(v.clone());
+                if let Ok(conn) = st.open_conn() {
+                    let _ = db::set_meta(&conn, "ignored_update_version", &v);
+                }
+            }
+            let snap = u.clone();
+            drop(u);
+            server::Response::json(&snap)
+        }
+        ("POST", "/api/update/open") => {
+            let url = st
+                .update_state
+                .lock()
+                .unwrap()
+                .release_url
+                .clone()
+                .unwrap_or_else(|| "https://github.com/linjunsu/token-lite/releases".to_string());
+            match updater::open_release_url(&url) {
+                Ok(()) => server::Response::json(&json!({ "ok": true })),
+                Err(e) => server::Response::err(400, &e.to_string()),
+            }
+        }
         ("POST", "/api/show") => {
             (st.notify_show)();
             server::Response::json(&json!({ "ok": true }))
@@ -831,7 +1005,21 @@ fn write_json_output(out_path: Option<&Path>, payload: &serde_json::Value) {
     }
 }
 
+fn bind_single_instance(port: u16, wait_for_old: bool) -> Option<TcpListener> {
+    let attempts = if wait_for_old { 30 } else { 1 };
+    for idx in 0..attempts {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
+            return Some(l);
+        }
+        if idx + 1 < attempts {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    None
+}
+
 fn main() {
+    updater::cleanup_old_binary();
     let args = parse_args();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let _ = std::fs::create_dir_all(&data_dir);
@@ -877,9 +1065,9 @@ fn main() {
         return;
     }
 
-    let listener = match TcpListener::bind(("127.0.0.1", args.port)) {
-        Ok(l) => l,
-        Err(_) => {
+    let listener = match bind_single_instance(args.port, args.after_update) {
+        Some(l) => l,
+        None => {
             if !args.no_gui {
                 ask_existing_to_show(args.port);
             }
@@ -899,9 +1087,12 @@ fn main() {
             db_path,
             scanning: AtomicBool::new(false),
             limits_refreshing: AtomicBool::new(false),
+            update_checking: AtomicBool::new(false),
+            update_applying: AtomicBool::new(false),
             dock_visible: AtomicBool::new(false),
             dock_side: Mutex::new("right"),
             taskbar_config: Mutex::new(init_tb),
+            update_state: Mutex::new(updater::UpdateStatus::initial(None)),
             last_error: Mutex::new(None),
             last_stats: Mutex::new(None),
             notify_show: Arc::new(|| {}),
@@ -912,6 +1103,7 @@ fn main() {
             notify_taskbar_data: Arc::new(|| {}),
             notify_taskbar_config: Arc::new(|_| {}),
             notify_toggle_taskbar: Arc::new(|| {}),
+            notify_update_ui: Arc::new(|| {}),
             notify_tray: Arc::new(|_| {}),
             notify_quit: Arc::new(|| std::process::exit(0)),
         });
@@ -928,16 +1120,17 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let (init_dock_visible, init_tb_cfg) = db::open_db(&db_path)
+    let (init_dock_visible, init_tb_cfg, init_ignored_ver) = db::open_db(&db_path)
         .ok()
         .map(|conn| {
             let dv = db::get_meta(&conn, "dock_visible")
                 .map(|v| v != "0")
                 .unwrap_or(true);
             let tb = taskbar::TaskbarConfig::load(&conn);
-            (dv, tb)
+            let ig = db::get_meta(&conn, "ignored_update_version").filter(|s| !s.is_empty());
+            (dv, tb, ig)
         })
-        .unwrap_or_else(|| (true, taskbar::TaskbarConfig::default()));
+        .unwrap_or_else(|| (true, taskbar::TaskbarConfig::default(), None));
 
     let p_show = proxy.clone();
     let p_dock = proxy.clone();
@@ -947,15 +1140,19 @@ fn main() {
     let p_tb_data = proxy.clone();
     let p_tb_cfg = proxy.clone();
     let p_tb_tog = proxy.clone();
+    let p_upd_ui = proxy.clone();
     let p_tray = proxy.clone();
     let p_quit = proxy.clone();
     let state = Arc::new(AppState {
         db_path,
         scanning: AtomicBool::new(false),
         limits_refreshing: AtomicBool::new(false),
+        update_checking: AtomicBool::new(false),
+        update_applying: AtomicBool::new(false),
         dock_visible: AtomicBool::new(init_dock_visible),
         dock_side: Mutex::new("right"),
         taskbar_config: Mutex::new(init_tb_cfg.clone()),
+        update_state: Mutex::new(updater::UpdateStatus::initial(init_ignored_ver)),
         last_error: Mutex::new(None),
         last_stats: Mutex::new(None),
         notify_show: Arc::new(move || {
@@ -981,6 +1178,9 @@ fn main() {
         }),
         notify_toggle_taskbar: Arc::new(move || {
             let _ = p_tb_tog.send_event(UserEvent::ToggleTaskbar);
+        }),
+        notify_update_ui: Arc::new(move || {
+            let _ = p_upd_ui.send_event(UserEvent::NotifyUiUpdate);
         }),
         notify_tray: Arc::new(move |tip| {
             let _ = p_tray.send_event(UserEvent::UpdateTray(tip));
@@ -1027,6 +1227,17 @@ fn main() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(15));
         let _ = p_tb_sync.send_event(UserEvent::SyncTaskbarPos);
+    });
+
+    // Silent background release check (5s after launch, then every 6 hours; 0% idle CPU)
+    let upd_loop_state = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        upd_loop_state.trigger_update_check(false);
+        loop {
+            std::thread::sleep(Duration::from_secs(6 * 3600));
+            upd_loop_state.trigger_update_check(false);
+        }
     });
 
     let (win_icon, tray_icon) = match load_icon_rgba() {
@@ -1179,6 +1390,7 @@ fn main() {
     let _ = tray_menu.append(&MenuItem::with_id("dock", "显示/隐藏边缘条", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("taskbar", "显示/隐藏任务栏小条", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("refresh", "立即刷新", true, None));
+    let _ = tray_menu.append(&MenuItem::with_id("check_update", "检查更新", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("quit", "退出", true, None));
     let init_tip = state.format_tooltip();
     let tray = tray_icon.and_then(|ic| {
@@ -1348,6 +1560,11 @@ fn main() {
                     "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
                 );
             }
+            Event::UserEvent(UserEvent::NotifyUiUpdate) => {
+                let _ = main_webview.evaluate_script(
+                    "window.__syncUpdateStatus&&window.__syncUpdateStatus();",
+                );
+            }
             Event::UserEvent(UserEvent::SyncTaskbarPos) => {
                 #[cfg(windows)]
                 if let Some(ref mut tb) = taskbar_widget {
@@ -1390,6 +1607,10 @@ fn main() {
                 "refresh" => {
                     ev_state.trigger_scan();
                     ev_state.trigger_limits_refresh();
+                }
+                "check_update" => {
+                    show_main();
+                    ev_state.trigger_update_check(true);
                 }
                 "quit" => *control_flow = ControlFlow::Exit,
                 _ => {}

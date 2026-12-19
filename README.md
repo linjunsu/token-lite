@@ -137,12 +137,20 @@ flowchart LR
 
 ## 快速开始
 
-### 环境要求
+### 直接下载（推荐）
+
+前往 [GitHub Releases](https://github.com/linjunsu/token-lite/releases/latest) 下载最新的 `token-lite.exe`（单文件约 `4.4 MB`），放进任意可写文件夹双击即可使用，无需安装运行库。
+
+- **内置自动更新**：启动后与每 6 小时静默检测 GitHub Releases 新版本（自动适配系统代理，空载 CPU 仍为 `0%`）。检测到新版后界面顶部弹出温和提示条，点击「立即更新」自动完成 **SHA-256 校验 → 原地替换 → 重启升级**，历史账本与任务栏配置完整保留；也可随时点击左下角版本号或托盘菜单手动检查。
+
+### 从源码构建
+
+#### 环境要求
 
 - Windows 10 / 11（推荐 Windows 11 以启用原生任务栏嵌入）
 - Rust 工具链（`rustup` + MSVC）与系统自带 WebView2 Runtime
 
-### 构建与运行
+#### 构建与运行
 
 ```powershell
 # 克隆仓库
@@ -158,7 +166,7 @@ cargo build --release
 
 发布产物位于 `target\release\token-lite.exe`（约 `4.4 MB`），默认仅监听本机 `127.0.0.1:47821`。
 
-### 常用命令与参数
+#### 常用命令与参数
 
 | 命令 / 参数 | 说明 |
 | :--- | :--- |
