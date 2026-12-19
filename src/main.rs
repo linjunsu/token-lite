@@ -708,6 +708,7 @@ enum UserEvent {
     PreviewDock(i32, i32),
     UpdateTaskbarData,
     ApplyTaskbarConfig(taskbar::TaskbarConfig),
+    #[cfg(windows)]
     NotifyUiTaskbarSync,
     NotifyUiUpdate,
     SyncTaskbarPos,
@@ -1653,7 +1654,7 @@ fn main() {
 
     let mut dock_ctx = WebContext::new(Some(data_dir.join("webview_dock")));
     let p_ipc = proxy.clone();
-    let mut dock_wvb = WebViewBuilder::new_with_web_context(&mut dock_ctx)
+    let dock_wvb = WebViewBuilder::new_with_web_context(&mut dock_ctx)
         .with_transparent(true)
         .with_devtools(false)
         .with_ipc_handler(move |req| {
@@ -1670,13 +1671,11 @@ fn main() {
         })
         .with_url(format!("{base_url}/dock"));
     #[cfg(windows)]
-    {
-        dock_wvb = dock_wvb
-            .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
-            .with_default_context_menus(false)
-            .with_browser_accelerator_keys(false)
-            .with_additional_browser_args(WEBVIEW_ARGS);
-    }
+    let dock_wvb = dock_wvb
+        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_additional_browser_args(WEBVIEW_ARGS);
     let dock_webview = match dock_wvb.build(&dock_window) {
         Ok(wv) => Some(wv),
         Err(err) => {
@@ -1983,6 +1982,7 @@ fn main() {
                     let _ = wv.evaluate_script("window.__pullDock&&window.__pullDock();");
                 }
             }
+            #[cfg(windows)]
             Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {
                 let _ = main_webview.evaluate_script(
                     "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
