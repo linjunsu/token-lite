@@ -1,0 +1,1384 @@
+//! Token Lite: lightweight local-first desktop usage & quota monitor.
+//! Strictly read-only on all user AI logs; stores its own SQLite ledger in %LOCALAPPDATA%\token-lite\.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod db;
+mod limits;
+mod parsers;
+mod pricing;
+mod proto;
+mod server;
+mod taskbar;
+
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::json;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, WindowBuilder};
+
+#[cfg(windows)]
+mod win_dock {
+    use crate::db;
+    use std::path::Path;
+    use tao::platform::windows::WindowExtWindows;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            val: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const VK_LBUTTON: i32 = 0x01;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+    pub const DOCK_VERT_W: f64 = 54.0;
+    pub const DOCK_VERT_H: f64 = 206.0;
+    pub const DOCK_FLOAT_W: f64 = 54.0;
+    pub const DOCK_FLOAT_H: f64 = 190.0;
+    pub const DOCK_TOP_W: f64 = 224.0;
+    pub const DOCK_TOP_H: f64 = 42.0;
+
+    pub fn logical_size_for_side(side: &str) -> (f64, f64) {
+        match side {
+            "top" => (DOCK_TOP_W, DOCK_TOP_H),
+            "float" => (DOCK_FLOAT_W, DOCK_FLOAT_H),
+            _ => (DOCK_VERT_W, DOCK_VERT_H),
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct DragState {
+        pub active: bool,
+        pub grab_rx: f64,
+        pub grab_ry: f64,
+        pub last_mode: &'static str,
+    }
+
+    pub fn load_saved_side(db_path: &Path) -> &'static str {
+        match db::open_db(db_path)
+            .ok()
+            .and_then(|c| db::get_meta(&c, "dock_side"))
+            .as_deref()
+        {
+            Some("left") => "left",
+            Some("top") => "top",
+            _ => "right",
+        }
+    }
+
+    fn work_area_for_hwnd(hwnd: isize) -> Rect {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if hmon != 0 && GetMonitorInfoW(hmon, &mut info) != 0 {
+                return info.rc_work;
+            }
+        }
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    pub fn apply_transparent_frame(window: &tao::window::Window) {
+        let hwnd = window.hwnd();
+        let dark_val: u32 = 1;
+        let no_round: u32 = DWMWCP_DONOTROUND;
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_val as *const u32).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&no_round as *const u32).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&no_border as *const u32).cast(),
+                4,
+            );
+        }
+    }
+
+    pub fn place_initial(window: &tao::window::Window, db_path: &Path, scale: f64) -> &'static str {
+        let hwnd = window.hwnd();
+        let work = work_area_for_hwnd(hwnd);
+        let side = load_saved_side(db_path);
+        let ratio = db::open_db(db_path)
+            .ok()
+            .and_then(|conn| {
+                db::get_meta(&conn, "dock_pos_ratio")
+                    .or_else(|| db::get_meta(&conn, "dock_y_ratio"))
+            })
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(if side == "top" { 0.5 } else { 0.42 })
+            .clamp(0.0, 1.0);
+        let (lw, lh) = logical_size_for_side(side);
+        let phys_w = (lw * scale).round() as i32;
+        let phys_h = (lh * scale).round() as i32;
+        let pad = (10.0 * scale).round() as i32;
+        let (x, y) = if side == "top" {
+            let min_x = work.left + pad;
+            let max_x = (work.right - phys_w - pad).max(min_x);
+            let tx = (min_x as f64 + ((max_x - min_x) as f64) * ratio)
+                .round()
+                .clamp(min_x as f64, max_x as f64) as i32;
+            (tx, work.top)
+        } else {
+            let tx = if side == "left" {
+                work.left
+            } else {
+                (work.right - phys_w).max(work.left)
+            };
+            let min_y = work.top + pad;
+            let max_y = (work.bottom - phys_h - pad).max(min_y);
+            let ty = (min_y as f64 + ((max_y - min_y) as f64) * ratio)
+                .round()
+                .clamp(min_y as f64, max_y as f64) as i32;
+            (tx, ty)
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        side
+    }
+
+    pub fn move_to(window: &tao::window::Window, x: i32, y: i32) {
+        let hwnd = window.hwnd();
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    pub fn snap_to_nearest_edge(window: &tao::window::Window, db_path: &Path) -> &'static str {
+        let hwnd = window.hwnd();
+        let mut rect = Rect::default();
+        unsafe {
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return "right";
+            }
+        }
+        let work = work_area_for_hwnd(hwnd);
+        let scale = window.scale_factor();
+        let pad = (10.0 * scale).round() as i32;
+        let center_x = (rect.left + rect.right) / 2;
+        let center_y = (rect.top + rect.bottom) / 2;
+        let d_left = (center_x - work.left).max(0);
+        let d_right = (work.right - center_x).max(0);
+        let d_top = (center_y - work.top).max(0);
+
+        let side: &'static str = if d_top <= d_left && d_top <= d_right {
+            "top"
+        } else if d_left <= d_right {
+            "left"
+        } else {
+            "right"
+        };
+
+        let (lw, lh) = logical_size_for_side(side);
+        let target_w = (lw * scale).round() as i32;
+        let target_h = (lh * scale).round() as i32;
+        let (target_x, target_y, ratio) = if side == "top" {
+            let min_x = work.left + pad;
+            let max_x = (work.right - target_w - pad).max(min_x);
+            let tx = (center_x - target_w / 2).clamp(min_x, max_x);
+            let span = (max_x - min_x).max(1) as f64;
+            (tx, work.top, ((tx - min_x) as f64 / span).clamp(0.0, 1.0))
+        } else {
+            let tx = if side == "left" {
+                work.left
+            } else {
+                (work.right - target_w).max(work.left)
+            };
+            let min_y = work.top + pad;
+            let max_y = (work.bottom - target_h - pad).max(min_y);
+            let ty = (center_y - target_h / 2).clamp(min_y, max_y);
+            let span = (max_y - min_y).max(1) as f64;
+            (tx, ty, ((ty - min_y) as f64 / span).clamp(0.0, 1.0))
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                target_x,
+                target_y,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        if let Ok(conn) = db::open_db(db_path) {
+            let _ = db::set_meta(&conn, "dock_side", side);
+            let _ = db::set_meta(&conn, "dock_pos_ratio", &format!("{ratio:.4}"));
+        }
+        side
+    }
+
+    pub fn drag_begin(window: &tao::window::Window, current_side: &'static str) -> DragState {
+        let hwnd = window.hwnd();
+        let mut rect = Rect::default();
+        let mut pt = Point::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let _ = GetCursorPos(&mut pt);
+        }
+        let w = (rect.right - rect.left).max(1) as f64;
+        let h = (rect.bottom - rect.top).max(1) as f64;
+        let rx = ((pt.x - rect.left) as f64 / w).clamp(0.2, 0.8);
+        let ry = ((pt.y - rect.top) as f64 / h).clamp(0.2, 0.8);
+        DragState {
+            active: true,
+            grab_rx: rx,
+            grab_ry: ry,
+            last_mode: current_side,
+        }
+    }
+
+    /// Updates window position and live edge orientation while dragging.
+    /// Returns `Some(mode)` when active (with current visual mode `"left"|"right"|"top"|"float"`),
+    /// or `None` if the mouse button was released and caller should finish snapping.
+    pub fn drag_step(
+        window: &tao::window::Window,
+        drag: &mut DragState,
+        override_pt: Option<(i32, i32)>,
+    ) -> Option<&'static str> {
+        let hwnd = window.hwnd();
+        let pt = if let Some((x, y)) = override_pt {
+            Point { x, y }
+        } else {
+            unsafe {
+                let pressed = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+                if !pressed {
+                    drag.active = false;
+                    return None;
+                }
+                let mut p = Point::default();
+                let _ = GetCursorPos(&mut p);
+                p
+            }
+        };
+
+        let work = work_area_for_hwnd(hwnd);
+        let scale = window.scale_factor();
+        let side_zone = (150.0 * scale).round() as i32;
+        let top_zone = (130.0 * scale).round() as i32;
+
+        let d_left = (pt.x - work.left).max(0);
+        let d_right = (work.right - pt.x).max(0);
+        let d_top = (pt.y - work.top).max(0);
+
+        let mode: &'static str = if d_top <= top_zone && d_top <= d_left && d_top <= d_right {
+            "top"
+        } else if d_left <= side_zone && d_left <= d_right {
+            "left"
+        } else if d_right <= side_zone {
+            "right"
+        } else {
+            "float"
+        };
+
+        let (lw, lh) = logical_size_for_side(mode);
+        let target_w = (lw * scale).round() as i32;
+        let target_h = (lh * scale).round() as i32;
+
+        // Keep cursor smoothly anchored when morphing between horizontal top notch and vertical pill.
+        let (rx, ry) = if (drag.last_mode == "top") != (mode == "top") {
+            (0.5, 0.5)
+        } else {
+            (drag.grab_rx, drag.grab_ry)
+        };
+        let raw_x = pt.x - (target_w as f64 * rx).round() as i32;
+        let raw_y = pt.y - (target_h as f64 * ry).round() as i32;
+
+        let target_x = raw_x.clamp(work.left, (work.right - target_w).max(work.left));
+        let target_y = raw_y.clamp(work.top, (work.bottom - target_h).max(work.top));
+        drag.last_mode = mode;
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                target_x,
+                target_y,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        Some(mode)
+    }
+}
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use wry::{ScrollBarStyle, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+
+const DEFAULT_PORT: u16 = 47821;
+const USD_TO_CNY: f64 = 7.2;
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const STYLES_CSS: &str = include_str!("../ui/styles.css");
+const APP_JS: &str = include_str!("../ui/app.js");
+const DOCK_HTML: &str = include_str!("../ui/dock.html");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+#[derive(Debug)]
+enum UserEvent {
+    Show,
+    ToggleDock,
+    DockDragBegin,
+    DockDragMove,
+    DockDragEnd,
+    SnapDock,
+    MoveDock(i32, i32),
+    PreviewDock(i32, i32),
+    UpdateTaskbarData,
+    ApplyTaskbarConfig(taskbar::TaskbarConfig),
+    NotifyUiTaskbarSync,
+    SyncTaskbarPos,
+    ToggleTaskbar,
+    UpdateTray(String),
+    Menu(MenuEvent),
+    Tray(TrayIconEvent),
+    Quit,
+}
+
+struct CliArgs {
+    scan_only: bool,
+    fetch_limits: bool,
+    no_gui: bool,
+    no_scan: bool,
+    data_dir: Option<PathBuf>,
+    port: u16,
+    out_path: Option<PathBuf>,
+}
+
+fn parse_args() -> CliArgs {
+    let mut out = CliArgs {
+        scan_only: false,
+        fetch_limits: false,
+        no_gui: false,
+        no_scan: false,
+        data_dir: None,
+        port: DEFAULT_PORT,
+        out_path: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--scan-only" => out.scan_only = true,
+            "--fetch-limits" => out.fetch_limits = true,
+            "--no-gui" => out.no_gui = true,
+            "--no-scan" => out.no_scan = true,
+            "--data-dir" => {
+                if let Some(v) = args.next() {
+                    out.data_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--port" => {
+                if let Some(v) = args.next() {
+                    if let Ok(p) = v.parse() {
+                        out.port = p;
+                    }
+                }
+            }
+            "--out" => {
+                if let Some(v) = args.next() {
+                    out.out_path = Some(PathBuf::from(v));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(local).join("token-lite")
+    } else if let Some(home) = parsers::home_dir() {
+        home.join(".token-lite")
+    } else {
+        PathBuf::from(".token-lite")
+    }
+}
+
+struct AppState {
+    db_path: PathBuf,
+    scanning: AtomicBool,
+    limits_refreshing: AtomicBool,
+    dock_visible: AtomicBool,
+    dock_side: Mutex<&'static str>,
+    taskbar_config: Mutex<taskbar::TaskbarConfig>,
+    last_error: Mutex<Option<String>>,
+    last_stats: Mutex<Option<parsers::ScanStats>>,
+    notify_show: Arc<dyn Fn() + Send + Sync>,
+    notify_toggle_dock: Arc<dyn Fn() + Send + Sync>,
+    notify_dock_snap: Arc<dyn Fn() + Send + Sync>,
+    notify_dock_move: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    notify_dock_preview: Arc<dyn Fn(i32, i32) + Send + Sync>,
+    notify_taskbar_data: Arc<dyn Fn() + Send + Sync>,
+    notify_taskbar_config: Arc<dyn Fn(taskbar::TaskbarConfig) + Send + Sync>,
+    notify_toggle_taskbar: Arc<dyn Fn() + Send + Sync>,
+    notify_tray: Arc<dyn Fn(String) + Send + Sync>,
+    notify_quit: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl AppState {
+    fn open_conn(&self) -> Result<Connection> {
+        db::open_db(&self.db_path)
+    }
+
+    fn format_tooltip(&self) -> String {
+        let Ok(conn) = self.open_conn() else {
+            return "Token Lite".to_string();
+        };
+        let t = db::query_tray_summary(&conn);
+        let cny = t.today_cost_usd * USD_TO_CNY;
+        let tok = format_compact_tokens(t.today_tokens);
+        format!("Token Lite · 今日 ¥{cny:.2} · {tok} tokens")
+    }
+
+    fn trigger_scan(self: &Arc<Self>) -> bool {
+        if self.scanning.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<parsers::ScanStats> {
+                let mut conn = st.open_conn()?;
+                let pricing = pricing::PricingTable::load(&conn)?;
+                parsers::run_scan(&mut conn, &pricing)
+            })();
+            match res {
+                Ok(stats) => {
+                    *st.last_stats.lock().unwrap() = Some(stats);
+                    *st.last_error.lock().unwrap() = None;
+                }
+                Err(err) => {
+                    *st.last_error.lock().unwrap() = Some(err.to_string());
+                }
+            }
+            st.scanning.store(false, Ordering::SeqCst);
+            let tip = st.format_tooltip();
+            (st.notify_tray)(tip);
+            (st.notify_taskbar_data)();
+        });
+        true
+    }
+
+    fn trigger_limits_refresh(self: &Arc<Self>) -> bool {
+        if self.limits_refreshing.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let st = self.clone();
+        std::thread::spawn(move || {
+            let items = limits::fetch_all();
+            if let Ok(conn) = st.open_conn() {
+                for lim in &items {
+                    let _ = db::save_limits(&conn, lim);
+                }
+            }
+            st.limits_refreshing.store(false, Ordering::SeqCst);
+            (st.notify_taskbar_data)();
+        });
+        true
+    }
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            server::Response::text(200, "text/html; charset=utf-8", INDEX_HTML.as_bytes())
+        }
+        ("GET", "/styles.css") => {
+            server::Response::text(200, "text/css; charset=utf-8", STYLES_CSS.as_bytes())
+        }
+        ("GET", "/app.js") => server::Response::text(
+            200,
+            "application/javascript; charset=utf-8",
+            APP_JS.as_bytes(),
+        ),
+        ("GET", "/dock") => {
+            server::Response::text(200, "text/html; charset=utf-8", DOCK_HTML.as_bytes())
+        }
+        ("GET", "/icon.png") => server::Response::text(200, "image/png", ICON_PNG),
+        ("GET", "/api/status") => {
+            let err = st.last_error.lock().unwrap().clone();
+            let stats = st.last_stats.lock().unwrap().clone();
+            let tb_enabled = st.taskbar_config.lock().unwrap().enabled;
+            server::Response::json(&json!({
+                "scanning": st.scanning.load(Ordering::SeqCst),
+                "limits_refreshing": st.limits_refreshing.load(Ordering::SeqCst),
+                "dock_visible": st.dock_visible.load(Ordering::SeqCst),
+                "taskbar_enabled": tb_enabled,
+                "usd_to_cny": USD_TO_CNY,
+                "last_error": err,
+                "last_stats": stats,
+            }))
+        }
+        ("GET", "/api/overview") => {
+            let period = req
+                .query
+                .get("period")
+                .map(String::as_str)
+                .unwrap_or("today");
+            match st
+                .open_conn()
+                .and_then(|conn| db::query_overview(&conn, period))
+            {
+                Ok(ov) => server::Response::json(&ov),
+                Err(e) => server::Response::err(500, &e.to_string()),
+            }
+        }
+        ("GET", "/api/sessions") => {
+            let period = req.query.get("period").map(String::as_str).unwrap_or("all");
+            let client = req.query.get("client").map(String::as_str).unwrap_or("all");
+            let q = req.query.get("q").map(String::as_str).unwrap_or("");
+            let sort = req
+                .query
+                .get("sort")
+                .map(String::as_str)
+                .unwrap_or("recent");
+            let page = req
+                .query
+                .get("page")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let page_size = req
+                .query
+                .get("page_size")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
+            let include_subagents = req
+                .query
+                .get("include_subagents")
+                .is_some_and(|v| v == "1" || v == "true");
+            match st.open_conn().and_then(|conn| {
+                db::query_sessions(
+                    &conn,
+                    &db::SessionQuery {
+                        period,
+                        client_filter: client,
+                        query: q,
+                        sort,
+                        page,
+                        page_size,
+                        include_subagents,
+                    },
+                )
+            }) {
+                Ok(res) => server::Response::json(&res),
+                Err(e) => server::Response::err(500, &e.to_string()),
+            }
+        }
+        ("GET", "/api/session/children") => {
+            let client = req.query.get("client").map(String::as_str).unwrap_or("");
+            let sid = req.query.get("session_id").map(String::as_str).unwrap_or("");
+            let period = req.query.get("period").map(String::as_str).unwrap_or("all");
+            match st
+                .open_conn()
+                .and_then(|conn| db::query_session_children(&conn, client, sid, period))
+            {
+                Ok(items) => server::Response::json(&json!({ "items": items })),
+                Err(e) => server::Response::err(500, &e.to_string()),
+            }
+        }
+        ("GET", "/api/projects") => {
+            let period = req.query.get("period").map(String::as_str).unwrap_or("all");
+            match st
+                .open_conn()
+                .and_then(|conn| db::query_projects(&conn, period))
+            {
+                Ok(items) => server::Response::json(&json!({ "period": period, "items": items })),
+                Err(e) => server::Response::err(500, &e.to_string()),
+            }
+        }
+        ("GET", "/api/limits") => match st.open_conn() {
+            Ok(conn) => server::Response::json(&json!({
+                "items": db::load_limits(&conn),
+                "refreshing": st.limits_refreshing.load(Ordering::SeqCst),
+            })),
+            Err(e) => server::Response::err(500, &e.to_string()),
+        },
+        ("GET", "/api/tray") => match st.open_conn() {
+            Ok(conn) => server::Response::json(&db::query_tray_summary(&conn)),
+            Err(e) => server::Response::err(500, &e.to_string()),
+        },
+        ("POST", "/api/refresh") => {
+            let started = st.trigger_scan();
+            server::Response::json(&json!({
+                "started": started,
+                "scanning": st.scanning.load(Ordering::SeqCst),
+            }))
+        }
+        ("POST", "/api/limits/refresh") => {
+            let started = st.trigger_limits_refresh();
+            server::Response::json(&json!({
+                "started": started,
+                "refreshing": st.limits_refreshing.load(Ordering::SeqCst),
+            }))
+        }
+        ("GET", "/api/taskbar/config") => {
+            let cfg = st.taskbar_config.lock().unwrap().clone();
+            server::Response::json(&cfg)
+        }
+        ("POST", "/api/taskbar/config") => {
+            match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                Ok(patch) => {
+                    let cfg = {
+                        let mut cur = st.taskbar_config.lock().unwrap();
+                        cur.apply_patch(&patch);
+                        cur.clone()
+                    };
+                    if let Ok(conn) = st.open_conn() {
+                        let _ = cfg.save(&conn);
+                    }
+                    (st.notify_taskbar_config)(cfg.clone());
+                    server::Response::json(&cfg)
+                }
+                Err(e) => server::Response::err(400, &format!("invalid config: {e}")),
+            }
+        }
+        ("POST", "/api/taskbar/toggle") => {
+            (st.notify_toggle_taskbar)();
+            let cur = !st.taskbar_config.lock().unwrap().enabled;
+            server::Response::json(&json!({ "ok": true, "enabled": cur }))
+        }
+        ("GET", "/api/dock/side") => {
+            let side = *st.dock_side.lock().unwrap();
+            server::Response::json(&json!({ "side": side }))
+        }
+        ("POST", "/api/dock/toggle") => {
+            (st.notify_toggle_dock)();
+            server::Response::json(&json!({ "ok": true }))
+        }
+        ("POST", "/api/dock/snap") => {
+            (st.notify_dock_snap)();
+            server::Response::json(&json!({ "ok": true }))
+        }
+        ("POST", "/api/dock/move") => {
+            let x = req.query.get("x").and_then(|s| s.parse::<i32>().ok());
+            let y = req.query.get("y").and_then(|s| s.parse::<i32>().ok());
+            if let (Some(px), Some(py)) = (x, y) {
+                (st.notify_dock_move)(px, py);
+                server::Response::json(&json!({ "ok": true, "x": px, "y": py }))
+            } else {
+                server::Response::err(400, "missing x/y")
+            }
+        }
+        ("POST", "/api/dock/preview") => {
+            let x = req.query.get("x").and_then(|s| s.parse::<i32>().ok());
+            let y = req.query.get("y").and_then(|s| s.parse::<i32>().ok());
+            if let (Some(px), Some(py)) = (x, y) {
+                (st.notify_dock_preview)(px, py);
+                server::Response::json(&json!({ "ok": true, "x": px, "y": py }))
+            } else {
+                server::Response::err(400, "missing x/y")
+            }
+        }
+        ("POST", "/api/show") => {
+            (st.notify_show)();
+            server::Response::json(&json!({ "ok": true }))
+        }
+        ("POST", "/api/quit") => {
+            (st.notify_quit)();
+            server::Response::json(&json!({ "ok": true }))
+        }
+        _ => server::Response::err(404, "not found"),
+    }
+}
+
+fn ask_existing_to_show(port: u16) {
+    let addr = format!("127.0.0.1:{port}");
+    if let Ok(parsed) = addr.parse() {
+        if let Ok(mut s) = TcpStream::connect_timeout(&parsed, Duration::from_secs(2)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(
+                b"POST /api/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+        }
+    }
+}
+
+fn write_json_output(out_path: Option<&Path>, payload: &serde_json::Value) {
+    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".into());
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, &text);
+    } else {
+        println!("{text}");
+    }
+}
+
+fn main() {
+    let args = parse_args();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
+    let db_path = data_dir.join("token-lite.sqlite");
+
+    if args.scan_only {
+        let mut conn = db::open_db(&db_path).expect("无法打开本地数据库");
+        let pricing = pricing::PricingTable::load(&conn).expect("加载价目缓存失败");
+        let stats = parsers::run_scan(&mut conn, &pricing).expect("扫描失败");
+        let ov_all = db::query_overview(&conn, "all").expect("汇总失败");
+        let ov_today = db::query_overview(&conn, "today").expect("今日汇总失败");
+        let payload = json!({
+            "db_path": db_path.to_string_lossy(),
+            "scan": stats,
+            "today": {
+                "tokens": ov_today.total_tokens,
+                "cost_usd": ov_today.cost_usd,
+                "calls": ov_today.call_count,
+                "sessions": ov_today.session_count,
+                "speed": ov_today.speed,
+            },
+            "all": {
+                "tokens": ov_all.total_tokens,
+                "cost_usd": ov_all.cost_usd,
+                "calls": ov_all.call_count,
+                "sessions": ov_all.session_count,
+                "cache_hit_pct": ov_all.cache_hit_pct,
+                "speed": ov_all.speed,
+                "clients": ov_all.clients,
+            }
+        });
+        write_json_output(args.out_path.as_deref(), &payload);
+        return;
+    }
+
+    if args.fetch_limits {
+        let conn = db::open_db(&db_path).expect("无法打开本地数据库");
+        let items = limits::fetch_all();
+        for lim in &items {
+            let _ = db::save_limits(&conn, lim);
+        }
+        write_json_output(args.out_path.as_deref(), &json!({ "limits": items }));
+        return;
+    }
+
+    let listener = match TcpListener::bind(("127.0.0.1", args.port)) {
+        Ok(l) => l,
+        Err(_) => {
+            if !args.no_gui {
+                ask_existing_to_show(args.port);
+            }
+            return;
+        }
+    };
+
+    if args.no_gui {
+        let init_tb = db::open_db(&db_path)
+            .ok()
+            .map(|c| taskbar::TaskbarConfig::load(&c))
+            .unwrap_or_default();
+        if let Ok(mut conn) = db::open_db(&db_path) {
+            let _ = db::sync_rollups(&mut conn);
+        }
+        let st = Arc::new(AppState {
+            db_path,
+            scanning: AtomicBool::new(false),
+            limits_refreshing: AtomicBool::new(false),
+            dock_visible: AtomicBool::new(false),
+            dock_side: Mutex::new("right"),
+            taskbar_config: Mutex::new(init_tb),
+            last_error: Mutex::new(None),
+            last_stats: Mutex::new(None),
+            notify_show: Arc::new(|| {}),
+            notify_toggle_dock: Arc::new(|| {}),
+            notify_dock_snap: Arc::new(|| {}),
+            notify_dock_move: Arc::new(|_, _| {}),
+            notify_dock_preview: Arc::new(|_, _| {}),
+            notify_taskbar_data: Arc::new(|| {}),
+            notify_taskbar_config: Arc::new(|_| {}),
+            notify_toggle_taskbar: Arc::new(|| {}),
+            notify_tray: Arc::new(|_| {}),
+            notify_quit: Arc::new(|| std::process::exit(0)),
+        });
+        if !args.no_scan {
+            st.trigger_scan();
+            st.trigger_limits_refresh();
+        }
+        let h_st = st.clone();
+        let handler = Arc::new(move |req: &server::Request| handle_request(&h_st, req));
+        server::serve(listener, handler);
+        return;
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let (init_dock_visible, init_tb_cfg) = db::open_db(&db_path)
+        .ok()
+        .map(|conn| {
+            let dv = db::get_meta(&conn, "dock_visible")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            let tb = taskbar::TaskbarConfig::load(&conn);
+            (dv, tb)
+        })
+        .unwrap_or_else(|| (true, taskbar::TaskbarConfig::default()));
+
+    let p_show = proxy.clone();
+    let p_dock = proxy.clone();
+    let p_snap = proxy.clone();
+    let p_move = proxy.clone();
+    let p_preview = proxy.clone();
+    let p_tb_data = proxy.clone();
+    let p_tb_cfg = proxy.clone();
+    let p_tb_tog = proxy.clone();
+    let p_tray = proxy.clone();
+    let p_quit = proxy.clone();
+    let state = Arc::new(AppState {
+        db_path,
+        scanning: AtomicBool::new(false),
+        limits_refreshing: AtomicBool::new(false),
+        dock_visible: AtomicBool::new(init_dock_visible),
+        dock_side: Mutex::new("right"),
+        taskbar_config: Mutex::new(init_tb_cfg.clone()),
+        last_error: Mutex::new(None),
+        last_stats: Mutex::new(None),
+        notify_show: Arc::new(move || {
+            let _ = p_show.send_event(UserEvent::Show);
+        }),
+        notify_toggle_dock: Arc::new(move || {
+            let _ = p_dock.send_event(UserEvent::ToggleDock);
+        }),
+        notify_dock_snap: Arc::new(move || {
+            let _ = p_snap.send_event(UserEvent::SnapDock);
+        }),
+        notify_dock_move: Arc::new(move |x, y| {
+            let _ = p_move.send_event(UserEvent::MoveDock(x, y));
+        }),
+        notify_dock_preview: Arc::new(move |x, y| {
+            let _ = p_preview.send_event(UserEvent::PreviewDock(x, y));
+        }),
+        notify_taskbar_data: Arc::new(move || {
+            let _ = p_tb_data.send_event(UserEvent::UpdateTaskbarData);
+        }),
+        notify_taskbar_config: Arc::new(move |cfg| {
+            let _ = p_tb_cfg.send_event(UserEvent::ApplyTaskbarConfig(cfg));
+        }),
+        notify_toggle_taskbar: Arc::new(move || {
+            let _ = p_tb_tog.send_event(UserEvent::ToggleTaskbar);
+        }),
+        notify_tray: Arc::new(move |tip| {
+            let _ = p_tray.send_event(UserEvent::UpdateTray(tip));
+        }),
+        notify_quit: Arc::new(move || {
+            let _ = p_quit.send_event(UserEvent::Quit);
+        }),
+    });
+
+    // Ensure DB & rollups exist immediately so UI can render cached data without blocking.
+    if let Ok(mut conn) = state.open_conn() {
+        let _ = db::sync_rollups(&mut conn);
+    }
+
+    // Background HTTP server on 127.0.0.1
+    let srv_state = state.clone();
+    std::thread::spawn(move || {
+        let handler = Arc::new(move |req: &server::Request| handle_request(&srv_state, req));
+        server::serve(listener, handler);
+    });
+
+    // Initial scan & quota fetch (non-blocking)
+    if !args.no_scan {
+        state.trigger_scan();
+        state.trigger_limits_refresh();
+    }
+
+    // Periodic incremental scan every 60s
+    let scan_loop_state = state.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        scan_loop_state.trigger_scan();
+    });
+
+    // Periodic quota refresh every 60s (fast enough to feel live without tripping OAuth 429 limits)
+    let lim_loop_state = state.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        lim_loop_state.trigger_limits_refresh();
+    });
+
+    // Lightweight taskbar anchor/explorer-restart sync every 15s (no redraw when unchanged)
+    let p_tb_sync = proxy.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let _ = p_tb_sync.send_event(UserEvent::SyncTaskbarPos);
+    });
+
+    let (win_icon, tray_icon) = match load_icon_rgba() {
+        Some((rgba, iw, ih)) => (
+            Icon::from_rgba(rgba.clone(), iw, ih).ok(),
+            tray_icon::Icon::from_rgba(rgba, iw, ih).ok(),
+        ),
+        None => (None, None),
+    };
+
+    let main_window = WindowBuilder::new()
+        .with_title("Token Lite · 极简监控")
+        .with_inner_size(LogicalSize::new(1320.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(980.0, 660.0))
+        .with_window_icon(win_icon)
+        .build(&event_loop)
+        .expect("创建主窗口失败");
+
+    // Flush curved 3-edge dock tab (left/right vertical 54x206, top horizontal notch 224x42; zero blur/animations)
+    #[cfg(windows)]
+    let init_side = win_dock::load_saved_side(&state.db_path);
+    #[cfg(not(windows))]
+    let init_side = "right";
+    #[cfg(windows)]
+    let (dock_w, dock_h) = win_dock::logical_size_for_side(init_side);
+    #[cfg(not(windows))]
+    let (dock_w, dock_h) = (54.0f64, 206.0f64);
+    let scale = event_loop
+        .primary_monitor()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let dock_window = WindowBuilder::new()
+        .with_title("")
+        .with_inner_size(LogicalSize::new(dock_w, dock_h))
+        .with_min_inner_size(LogicalSize::new(36.0, 36.0))
+        .with_decorations(false)
+        .with_undecorated_shadow(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_always_on_top(true)
+        .with_skip_taskbar(true)
+        .build(&event_loop)
+        .expect("创建边缘条窗口失败");
+    #[cfg(windows)]
+    {
+        win_dock::apply_transparent_frame(&dock_window);
+        let placed = win_dock::place_initial(&dock_window, &state.db_path, scale);
+        *state.dock_side.lock().unwrap() = placed;
+        if !init_dock_visible {
+            dock_window.set_visible(false);
+        }
+    }
+    let _ = init_side;
+
+    let mut web_ctx = WebContext::new(Some(data_dir.join("webview")));
+    let base_url = format!("http://127.0.0.1:{}", args.port);
+    // WebView2 requires identical environment options for controllers sharing one WebContext.
+    const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,OverscrollEffectOnNonRootScrollers";
+    let main_webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
+        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_additional_browser_args(WEBVIEW_ARGS)
+        .with_url(format!("{base_url}/"))
+        .build(&main_window)
+        .expect("创建主网页视图失败");
+
+    let mut dock_ctx = WebContext::new(Some(data_dir.join("webview_dock")));
+    let p_ipc = proxy.clone();
+    let dock_webview = match WebViewBuilder::new_with_web_context(&mut dock_ctx)
+        .with_transparent(true)
+        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_devtools(false)
+        .with_additional_browser_args(WEBVIEW_ARGS)
+        .with_ipc_handler(move |req| match req.body().as_str() {
+            "drag_begin" => {
+                let _ = p_ipc.send_event(UserEvent::DockDragBegin);
+            }
+            "drag_move" => {
+                let _ = p_ipc.send_event(UserEvent::DockDragMove);
+            }
+            "drag_end" => {
+                let _ = p_ipc.send_event(UserEvent::DockDragEnd);
+            }
+            "show" => {
+                let _ = p_ipc.send_event(UserEvent::Show);
+            }
+            _ => {}
+        })
+        .with_url(format!("{base_url}/dock"))
+        .build(&dock_window)
+    {
+        Ok(wv) => Some(wv),
+        Err(err) => {
+            let _ = std::fs::write(data_dir.join("dock_err.log"), format!("{err:?}\n"));
+            state.dock_visible.store(false, Ordering::SeqCst);
+            dock_window.set_visible(false);
+            None
+        }
+    };
+
+    // Native Windows 11 taskbar widget embedded inside Shell_TrayWnd (0% idle CPU, zero WebView2 overhead)
+    #[cfg(windows)]
+    let mut taskbar_widget = {
+        let init_metrics = state
+            .open_conn()
+            .ok()
+            .map(|c| taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&c)))
+            .unwrap_or_default();
+        let cb_show = proxy.clone();
+        let cb_ref = state.clone();
+        let cb_dock = proxy.clone();
+        let cb_cfg = state.clone();
+        let cb_ui = proxy.clone();
+        taskbar::TaskbarWidget::create(
+            &state.db_path,
+            USD_TO_CNY,
+            init_tb_cfg,
+            init_metrics,
+            taskbar::TaskbarCallbacks {
+                on_show: Arc::new(move || {
+                    let _ = cb_show.send_event(UserEvent::Show);
+                }),
+                on_refresh: Arc::new(move || {
+                    cb_ref.trigger_scan();
+                    cb_ref.trigger_limits_refresh();
+                }),
+                on_toggle_dock: Arc::new(move || {
+                    let _ = cb_dock.send_event(UserEvent::ToggleDock);
+                }),
+                on_config_changed: Arc::new(move |cfg| {
+                    *cb_cfg.taskbar_config.lock().unwrap() = cfg;
+                    let _ = cb_ui.send_event(UserEvent::NotifyUiTaskbarSync);
+                }),
+            },
+        )
+    };
+
+    // System tray
+    let tray_menu = Menu::new();
+    let _ = tray_menu.append(&MenuItem::with_id("show", "打开主窗口", true, None));
+    let _ = tray_menu.append(&MenuItem::with_id("dock", "显示/隐藏边缘条", true, None));
+    let _ = tray_menu.append(&MenuItem::with_id("taskbar", "显示/隐藏任务栏小条", true, None));
+    let _ = tray_menu.append(&MenuItem::with_id("refresh", "立即刷新", true, None));
+    let _ = tray_menu.append(&MenuItem::with_id("quit", "退出", true, None));
+    let init_tip = state.format_tooltip();
+    let tray = tray_icon.and_then(|ic| {
+        TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu))
+            .with_tooltip(&init_tip)
+            .with_icon(ic)
+            .build()
+            .ok()
+    });
+
+    let p1 = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |e| {
+        let _ = p1.send_event(UserEvent::Menu(e));
+    }));
+    let p2 = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        let _ = p2.send_event(UserEvent::Tray(e));
+    }));
+
+    let ev_state = state.clone();
+    #[cfg(windows)]
+    let mut drag_state = win_dock::DragState::default();
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _keep = (&main_webview, &dock_webview, &web_ctx, &dock_ctx);
+        let show_main = || {
+            main_window.set_visible(true);
+            main_window.set_minimized(false);
+            main_window.set_focus();
+        };
+        let toggle_dock = || {
+            let next = !ev_state.dock_visible.load(Ordering::SeqCst);
+            ev_state.dock_visible.store(next, Ordering::SeqCst);
+            dock_window.set_visible(next);
+            if let Ok(conn) = ev_state.open_conn() {
+                let _ = db::set_meta(&conn, "dock_visible", if next { "1" } else { "0" });
+            }
+        };
+        match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if window_id == main_window.id() {
+                    main_window.set_visible(false);
+                } else if window_id == dock_window.id() {
+                    ev_state.dock_visible.store(false, Ordering::SeqCst);
+                    dock_window.set_visible(false);
+                }
+            }
+            Event::UserEvent(UserEvent::Show) => show_main(),
+            Event::UserEvent(UserEvent::ToggleDock) => toggle_dock(),
+            Event::UserEvent(UserEvent::DockDragBegin) => {
+                #[cfg(windows)]
+                {
+                    let cur = *ev_state.dock_side.lock().unwrap();
+                    drag_state = win_dock::drag_begin(&dock_window, cur);
+                }
+            }
+            Event::UserEvent(UserEvent::DockDragMove) => {
+                #[cfg(windows)]
+                if drag_state.active {
+                    let prev_mode = drag_state.last_mode;
+                    match win_dock::drag_step(&dock_window, &mut drag_state, None) {
+                        Some(mode) => {
+                            if mode != prev_mode {
+                                *ev_state.dock_side.lock().unwrap() = mode;
+                                if let Some(ref wv) = dock_webview {
+                                    let _ = wv.evaluate_script(&format!(
+                                        "window.__setDockSide&&window.__setDockSide('{mode}');"
+                                    ));
+                                }
+                            }
+                        }
+                        None => {
+                            let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                            *ev_state.dock_side.lock().unwrap() = side;
+                            if let Some(ref wv) = dock_webview {
+                                let _ = wv.evaluate_script(&format!(
+                                    "window.__setDockSide&&window.__setDockSide('{side}');"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::DockDragEnd) => {
+                #[cfg(windows)]
+                {
+                    drag_state.active = false;
+                    let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                    *ev_state.dock_side.lock().unwrap() = side;
+                    if let Some(ref wv) = dock_webview {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__setDockSide&&window.__setDockSide('{side}');"
+                        ));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::SnapDock) => {
+                #[cfg(windows)]
+                {
+                    drag_state.active = false;
+                    let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                    *ev_state.dock_side.lock().unwrap() = side;
+                    if let Some(ref wv) = dock_webview {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__setDockSide&&window.__setDockSide('{side}');"
+                        ));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::MoveDock(x, y)) => {
+                #[cfg(windows)]
+                win_dock::move_to(&dock_window, x, y);
+            }
+            Event::UserEvent(UserEvent::PreviewDock(x, y)) => {
+                #[cfg(windows)]
+                {
+                    drag_state.active = true;
+                    drag_state.grab_rx = 0.5;
+                    drag_state.grab_ry = 0.5;
+                    if let Some(mode) = win_dock::drag_step(&dock_window, &mut drag_state, Some((x, y))) {
+                        *ev_state.dock_side.lock().unwrap() = mode;
+                        if let Some(ref wv) = dock_webview {
+                            let _ = wv.evaluate_script(&format!(
+                                "window.__setDockSide&&window.__setDockSide('{mode}');"
+                            ));
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateTaskbarData) => {
+                #[cfg(windows)]
+                if let Some(ref mut tb) = taskbar_widget {
+                    if let Ok(conn) = ev_state.open_conn() {
+                        let m = taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&conn));
+                        tb.update_data(m);
+                    }
+                }
+                if let Some(ref wv) = dock_webview {
+                    let _ = wv.evaluate_script("window.__pullDock&&window.__pullDock();");
+                }
+            }
+            Event::UserEvent(UserEvent::ApplyTaskbarConfig(cfg)) => {
+                #[cfg(windows)]
+                if let Some(ref mut tb) = taskbar_widget {
+                    tb.apply_config(cfg);
+                }
+            }
+            Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {
+                let _ = main_webview.evaluate_script(
+                    "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
+                );
+            }
+            Event::UserEvent(UserEvent::SyncTaskbarPos) => {
+                #[cfg(windows)]
+                if let Some(ref mut tb) = taskbar_widget {
+                    tb.sync_position();
+                }
+            }
+            Event::UserEvent(UserEvent::ToggleTaskbar) => {
+                let mut cfg = ev_state.taskbar_config.lock().unwrap().clone();
+                cfg.enabled = !cfg.enabled;
+                if let Ok(conn) = ev_state.open_conn() {
+                    let _ = cfg.save(&conn);
+                }
+                *ev_state.taskbar_config.lock().unwrap() = cfg.clone();
+                #[cfg(windows)]
+                if let Some(ref mut tb) = taskbar_widget {
+                    tb.apply_config(cfg);
+                }
+            }
+            Event::UserEvent(UserEvent::UpdateTray(tip)) => {
+                if let Some(ref t) = tray {
+                    let _ = t.set_tooltip(Some(tip));
+                }
+            }
+            Event::UserEvent(UserEvent::Quit) => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(UserEvent::Menu(e)) => match e.id.0.as_str() {
+                "show" => show_main(),
+                "dock" => toggle_dock(),
+                "taskbar" => {
+                    let mut cfg = ev_state.taskbar_config.lock().unwrap().clone();
+                    cfg.enabled = !cfg.enabled;
+                    if let Ok(conn) = ev_state.open_conn() {
+                        let _ = cfg.save(&conn);
+                    }
+                    *ev_state.taskbar_config.lock().unwrap() = cfg.clone();
+                    #[cfg(windows)]
+                    if let Some(ref mut tb) = taskbar_widget {
+                        tb.apply_config(cfg);
+                    }
+                }
+                "refresh" => {
+                    ev_state.trigger_scan();
+                    ev_state.trigger_limits_refresh();
+                }
+                "quit" => *control_flow = ControlFlow::Exit,
+                _ => {}
+            },
+            Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            })) => show_main(),
+            _ => {}
+        }
+    });
+}

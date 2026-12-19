@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Token Lite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <linearGradient id="agGrad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#3186ff"/>
+        <stop offset="45%" stop-color="#00b95c"/>
+        <stop offset="78%" stop-color="#fbbc04"/>
+        <stop offset="100%" stop-color="#fc413d"/>
+      </linearGradient>
+    </defs>
+  </svg>
+  <div class="app-frame">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-img" src="/icon.png" alt="Token Lite" width="32" height="32" onerror="this.style.display='none';document.getElementById('brandFallback').style.display='flex';" />
+        <span class="brand-fallback" id="brandFallback" style="display:none">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M5 17v-4M12 17V7M19 17v-8" />
+          </svg>
+        </span>
+        <div class="brand-meta">
+          <span class="brand-name">Token Lite</span>
+          <span class="brand-sub">本地极简监控</span>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="主导航">
+        <button type="button" class="nav-btn active" data-view="overview">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/></svg>
+          <span>概览</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="sessions">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>会话</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="projects">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>项目</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="limits">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a10 10 0 1 0-10-10"/><path d="M12 6v6l4 2"/><path d="M2 12h4"/></svg>
+          <span>额度</span>
+        </button>
+        <button type="button" class="nav-btn" data-view="taskbar">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="8" y1="17.5" x2="11" y2="17.5"/><line x1="14" y1="17.5" x2="17" y2="17.5"/></svg>
+          <span>任务栏</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="mini-pulse" id="sidebarPulse">
+        <div class="mini-pulse-label">今日实时速览</div>
+        <div class="mini-pulse-val" id="pulseSpend">—</div>
+        <div class="mini-pulse-row">
+          <span id="pulseTok">— tokens</span>
+          <span class="pulse-speed" id="pulseSpeed">—</span>
+        </div>
+      </div>
+
+      <div class="sidebar-actions">
+        <button type="button" class="side-act" id="dockToggleBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+          <span>边缘条</span>
+        </button>
+        <button type="button" class="side-act primary" id="refreshBtn">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+          <span id="refreshBtnText">刷新</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="content-pane">
+      <header class="stage-head">
+        <div>
+          <h1 class="stage-title" id="stageTitle">概览</h1>
+          <div class="status-strip" id="statusStrip">正在读取本地账本…</div>
+        </div>
+        <div class="seg-group" id="periodTabs" role="group" aria-label="时间范围">
+          <button type="button" class="seg-btn active" data-period="today">今日</button>
+          <button type="button" class="seg-btn" data-period="month">本月</button>
+          <button type="button" class="seg-btn" data-period="all">总计</button>
+        </div>
+      </header>
+
+      <main class="stage-body">
+        <section id="view-overview" class="view active" aria-label="用量概览">
+          <div class="hero-grid" id="heroGrid"></div>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2>剩余额度</h2>
+              <button type="button" class="link-btn" id="gotoLimitsBtn">查看详情 →</button>
+            </div>
+            <div class="quota-grid" id="quotaStrip"></div>
+          </section>
+
+          <div class="split-row">
+            <section class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>近 30 天走势</h2>
+                  <span class="head-meta" id="daily30Meta"></span>
+                </div>
+                <div class="seg-group small" id="trendMetricTabs">
+                  <button type="button" class="seg-btn active" data-metric="tokens">Token</button>
+                  <button type="button" class="seg-btn" data-metric="cost">花销</button>
+                </div>
+              </div>
+              <div class="svg-wrap" id="dailyChartWrap"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2 id="breakdownTitle">工具构成</h2>
+                <div class="seg-group small" id="breakdownTabs">
+                  <button type="button" class="seg-btn active" data-mode="clients">按工具</button>
+                  <button type="button" class="seg-btn" data-mode="models">按模型</button>
+                </div>
+              </div>
+              <div id="breakdownWrap"></div>
+            </section>
+          </div>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>全年活跃热力图</h2>
+                <span class="head-meta">过去 365 天每日 Token 活跃度</span>
+              </div>
+              <div class="heat-legend" aria-hidden="true">
+                <span>少</span>
+                <i style="background:#edf1f5"></i>
+                <i style="background:#dbe8f3"></i>
+                <i style="background:#bed6ed"></i>
+                <i style="background:#9bbfe3"></i>
+                <i style="background:#78a5d4"></i>
+                <i style="background:#5688c1"></i>
+                <i style="background:#3869a6"></i>
+                <span>多</span>
+              </div>
+            </div>
+            <div class="svg-wrap" id="heatmapWrap"></div>
+            <div class="streak-strip" id="streakStrip"></div>
+          </section>
+        </section>
+
+        <section id="view-sessions" class="view" aria-label="会话列表">
+          <section class="panel">
+            <div class="filter-bar">
+              <input type="search" id="sessionSearch" placeholder="搜索会话标题、模型或项目文件夹…" aria-label="搜索会话标题、模型或项目文件夹" />
+              <div class="chip-group" id="clientChips">
+                <button type="button" class="chip active" data-client="all">全部</button>
+                <button type="button" class="chip" data-client="claude">Claude</button>
+                <button type="button" class="chip" data-client="codex">Codex</button>
+                <button type="button" class="chip" data-client="dsh">DSH</button>
+                <button type="button" class="chip" data-client="zcode">ZCode</button>
+                <button type="button" class="chip" data-client="antigravity">Antigravity</button>
+              </div>
+              <select id="sessionSort" aria-label="排序方式">
+                <option value="recent">最近活跃</option>
+                <option value="cost">花费最高</option>
+                <option value="tokens">Token 最多</option>
+                <option value="speed">纯吐字最快</option>
+              </select>
+              <button type="button" class="chip" id="subagentToggle" title="默认将子会话合并计入主会话">仅主会话</button>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table sessions-table">
+                <thead>
+                  <tr>
+                    <th>工具</th>
+                    <th>会话标题</th>
+                    <th>项目</th>
+                    <th>模型</th>
+                    <th class="num">Token</th>
+                    <th class="num">花费</th>
+                    <th class="num">纯吐字</th>
+                    <th class="num">活跃</th>
+                  </tr>
+                </thead>
+                <tbody id="sessionsBody"></tbody>
+              </table>
+            </div>
+
+            <div class="pager" id="sessionsPager"></div>
+          </section>
+        </section>
+
+        <section id="view-projects" class="view" aria-label="项目汇总">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>按项目文件夹汇总</h2>
+              <span class="head-meta" id="projectsMeta"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>项目文件夹</th>
+                    <th>涉及工具</th>
+                    <th class="num">会话数</th>
+                    <th class="num">总 Token</th>
+                    <th class="share-col">占比</th>
+                    <th class="num">花费</th>
+                    <th class="num">纯吐字速度</th>
+                  </tr>
+                </thead>
+                <tbody id="projectsBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-limits" class="view" aria-label="剩余额度">
+          <div class="limits-head">
+            <p class="limits-note">仅查询 Claude、Codex 与 Antigravity 三家官方或本地 CLI 额度，后台每 1 分钟静默更新一次。</p>
+            <button type="button" class="side-act primary auto" id="refreshLimitsBtn">立即刷新额度</button>
+          </div>
+          <div class="limits-detail-grid" id="limitsDetailGrid"></div>
+        </section>
+
+        <section id="view-taskbar" class="view" aria-label="任务栏小条设置">
+          <section class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>实时效果预览</h2>
+                <span class="head-meta">改动会立即同步到桌面底部任务栏，支持在任务栏上直接按住左右拖动，右键可快速切样式或隐藏</span>
+              </div>
+              <div class="tb-top-toggles">
+                <button type="button" class="chip active" id="tbEnabledBtn">任务栏小条：开</button>
+                <button type="button" class="chip" id="tbDockBtn">边缘条：开</button>
+              </div>
+            </div>
+            <div class="tb-preview-stage" aria-label="任务栏预览">
+              <div class="tb-mock-icons" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              <div class="tb-preview-widget" id="tbPreviewWidget"></div>
+              <div class="tb-mock-tray" aria-hidden="true"><span>15:15</span></div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>展示内容</h2>
+                <span class="head-meta">按勾选顺序显示，去掉不用的项会自动收窄任务栏宽度</span>
+              </div>
+            </div>
+            <div class="tb-item-grid" id="tbItemChecks">
+              <button type="button" class="tb-check" data-key="show_claude">Claude 额度</button>
+              <button type="button" class="tb-check" data-key="show_codex">Codex 额度</button>
+              <button type="button" class="tb-check" data-key="show_antigravity">Antigravity 额度</button>
+              <button type="button" class="tb-check" data-key="show_today_cost">今日花销</button>
+              <button type="button" class="tb-check" data-key="show_today_tokens">今日用量</button>
+              <button type="button" class="tb-check" data-key="show_speed">纯吐字速度</button>
+            </div>
+          </section>
+
+          <div class="split-row">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>版式与位置</h2>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">显示版式</span>
+                <div class="seg-group" id="tbStyleTabs">
+                  <button type="button" class="seg-btn" data-style="rings">品牌圆环</button>
+                  <button type="button" class="seg-btn" data-style="compact">双行紧凑（仿 Argus）</button>
+                </div>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">停靠区域</span>
+                <div class="seg-group" id="tbAnchorTabs">
+                  <button type="button" class="seg-btn" data-anchor="right">托盘左侧</button>
+                  <button type="button" class="seg-btn" data-anchor="left">图标左侧</button>
+                  <button type="button" class="seg-btn" data-anchor="custom">自由拖动</button>
+                </div>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">水平微调</span>
+                <div class="tb-range-wrap">
+                  <input type="range" id="tbOffsetRange" min="-500" max="500" step="5" value="0" aria-label="水平偏移像素" />
+                  <span class="tb-range-val" id="tbOffsetVal">0 px</span>
+                  <button type="button" class="side-act auto" id="tbResetPosBtn">恢复默认</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2>配色与字号</h2>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">配色方案</span>
+                <div class="tb-theme-grid" id="tbThemeChips">
+                  <button type="button" class="tb-theme-btn" data-theme="brand"><i style="background:#5ed0bf"></i>品牌默认</button>
+                  <button type="button" class="tb-theme-btn" data-theme="argus"><i style="background:#44cef5"></i>青紫霓虹</button>
+                  <button type="button" class="tb-theme-btn" data-theme="mono"><i style="background:#eef2f8;border:1px solid #cbd5e1"></i>纯净单色</button>
+                  <button type="button" class="tb-theme-btn" data-theme="warm"><i style="background:#f0ba6c"></i>暖金护眼</button>
+                  <button type="button" class="tb-theme-btn" data-theme="custom"><i style="background:#7ea5ff"></i>自定义</button>
+                </div>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">自定义颜色</span>
+                <div class="tb-color-pair">
+                  <label class="tb-color-pick">
+                    <span>主文字 / 图标</span>
+                    <input type="color" id="tbTextColor" value="#eef2f8" />
+                  </label>
+                  <label class="tb-color-pick">
+                    <span>数值 / 强调色</span>
+                    <input type="color" id="tbAccentColor" value="#7ea5ff" />
+                  </label>
+                </div>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">字号大小</span>
+                <div class="seg-group" id="tbFontTabs">
+                  <button type="button" class="seg-btn" data-font="sm">紧凑</button>
+                  <button type="button" class="seg-btn" data-font="md">标准</button>
+                  <button type="button" class="seg-btn" data-font="lg">偏大</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="floating-tip" id="chartTip" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

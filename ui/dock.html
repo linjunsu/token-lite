@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token Lite Dock</title>
+<style>
+*{box-sizing:border-box}
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent;color:#EDF1F6;font-family:'Segoe UI Variable Text','Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums;user-select:none}
+.dock{position:relative;width:100%;height:100%;touch-action:none;outline:none}
+.shell{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none}
+.shell-top,.shell-float{display:none}
+.dock[data-side=left] .shell-vert{transform:scaleX(-1)}
+.dock[data-side=top] .shell-vert,.dock[data-side=float] .shell-vert{display:none}
+.dock[data-side=top] .shell-top{display:block}
+.dock[data-side=float] .shell-float{display:block}
+.inner{position:relative;z-index:1;width:100%;height:100%;padding:26px 0 26px 2px;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:default}
+.dock[data-side=left] .inner{padding:26px 2px 26px 0}
+.dock[data-side=float] .inner{padding:18px 0}
+.dock[data-side=top] .inner{padding:0 24px 2px;flex-direction:row;align-items:center;justify-content:center}
+.inner:active{cursor:grabbing}
+.rings{display:flex;flex-direction:column;align-items:center;gap:6px;width:100%}
+.dock[data-side=top] .rings{flex-direction:row;justify-content:space-between;gap:10px;width:100%}
+.meter{display:flex;flex-direction:column;align-items:center;gap:2px;--accent:#8AAFFF;--ink:#EDF1F6;--track:#333B47}
+.dock[data-side=top] .meter{flex-direction:row;gap:5px}
+.meter[data-key=claude]{--accent:#D98B69}
+.meter[data-key=codex]{--accent:#68C7BD}
+.meter[data-key=antigravity]{--accent:#7EA5FF}
+.meter[data-state=warn]{--accent:#DFB36E;--ink:#F1CC93}
+.meter[data-state=low]{--accent:#F0807C;--ink:#FFABA5}
+.meter[data-state=empty]{--track:#303641;--ink:#78818E}
+.dial{display:block;width:32px;height:32px;overflow:visible;flex:none}
+.dock[data-side=top] .dial{width:26px;height:26px}
+.track,.arc{fill:none;stroke-width:2.8}
+.track{stroke:var(--track)}
+.arc{stroke:var(--accent);stroke-linecap:round}
+.logo{fill:#E7ECF3}
+.meter[data-state=empty] .logo{fill:#747D8A}
+.pct{font-size:11px;font-weight:650;line-height:13px;letter-spacing:-0.2px;color:var(--ink);white-space:nowrap}
+.dock[data-side=top] .pct{font-size:12px;line-height:14px}
+</style>
+</head>
+<body>
+<main id="dock" class="dock" data-side="right" tabindex="0" aria-label="Token Lite 边缘条，轻点打开主窗口，拖动吸附左、右或顶部边缘">
+  <svg class="shell shell-vert" viewBox="0 0 54 206" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="dockFillV" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#222833"/>
+        <stop offset="52%" stop-color="#1A1F28"/>
+        <stop offset="100%" stop-color="#151921"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#dockFillV)" d="M54 0 C54 11 45 16 34 16 L19.5 16 C9 16 1.5 23.5 1.5 34 L1.5 172 C1.5 182.5 9 190 19.5 190 L34 190 C45 190 54 195 54 206 Z"/>
+    <path fill="none" stroke="#455061" stroke-width="1" d="M53.5 0.5 C53.5 11.2 44.8 16 34 16 L19.5 16 C9 16 1.5 23.5 1.5 34 L1.5 172 C1.5 182.5 9 190 19.5 190 L34 190 C44.8 190 53.5 194.8 53.5 205.5"/>
+  </svg>
+  <svg class="shell shell-float" viewBox="0 0 54 190" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="dockFillF" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#242B37"/>
+        <stop offset="55%" stop-color="#1A1F28"/>
+        <stop offset="100%" stop-color="#151921"/>
+      </linearGradient>
+    </defs>
+    <rect x="1.5" y="1.5" width="51" height="187" rx="25.5" fill="url(#dockFillF)" stroke="#526074" stroke-width="1"/>
+  </svg>
+  <svg class="shell shell-top" viewBox="0 0 224 42" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="dockFillH" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#222833"/>
+        <stop offset="55%" stop-color="#1A1F28"/>
+        <stop offset="100%" stop-color="#151921"/>
+      </linearGradient>
+    </defs>
+    <path fill="url(#dockFillH)" d="M0 0 C11 0 16 9 16 20 L16 24.5 C16 34 23.5 40.5 33 40.5 L191 40.5 C200.5 40.5 208 34 208 24.5 L208 20 C208 9 213 0 224 0 Z"/>
+    <path fill="none" stroke="#455061" stroke-width="1" d="M0.5 0.5 C11.2 0.5 16 9.2 16 20 L16 24.5 C16 34 23.5 40.5 33 40.5 L191 40.5 C200.5 40.5 208 34 208 24.5 L208 20 C208 9.2 212.8 0.5 223.5 0.5"/>
+  </svg>
+  <div class="inner" id="inner">
+    <section class="rings" id="rings" aria-label="剩余额度"></section>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  window.addEventListener('contextmenu', e => e.preventDefault());
+  window.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && ['p', 's', 'u', 'r'].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+    }
+  });
+
+  const dock = document.getElementById('dock');
+  const inner = document.getElementById('inner');
+  const rings = document.getElementById('rings');
+
+  window.__setDockSide = side => {
+    dock.dataset.side = (side === 'left' || side === 'top' || side === 'float') ? side : 'right';
+  };
+  window.__pullDock = () => pull();
+
+  function sendIpc(msg) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(msg);
+      return true;
+    }
+    return false;
+  }
+
+  const providers = [
+    {
+      key: 'claude',
+      name: 'Claude',
+      path: 'M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z'
+    },
+    {
+      key: 'codex',
+      name: 'Codex',
+      path: 'M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z'
+    },
+    {
+      key: 'antigravity',
+      name: 'Antigravity',
+      path: 'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z'
+    }
+  ];
+
+  const meters = providers.map(meta => {
+    const el = document.createElement('div');
+    el.className = 'meter';
+    el.dataset.key = meta.key;
+    el.dataset.state = 'empty';
+    el.setAttribute('role', 'img');
+    el.setAttribute('aria-label', meta.name + '，额度暂不可用');
+    el.innerHTML = `<svg class="dial" viewBox="0 0 32 32" aria-hidden="true">
+      <circle class="track" cx="16" cy="16" r="14.2"/>
+      <path class="arc" pathLength="100" d="M16 1.8 A14.2 14.2 0 1 1 16 30.2 A14.2 14.2 0 1 1 16 1.8" visibility="hidden"/>
+      <svg x="9" y="9" width="14" height="14" viewBox="0 0 24 24"><path class="logo" fill-rule="evenodd" d="${meta.path}"/></svg>
+    </svg><span class="pct">—</span>`;
+    rings.appendChild(el);
+    return { meta, el, arc: el.querySelector('.arc'), label: el.querySelector('.pct'), last: undefined };
+  });
+
+  function quota(p) {
+    if (p?.status !== 'ok' || !p.windows?.length) return null;
+    const values = p.windows.map(w => w.remaining_pct).filter(Number.isFinite);
+    return values.length ? Math.max(0, Math.min(100, ...values)) : null;
+  }
+
+  function render(data) {
+    const map = new Map((data.limits || []).map(p => [p.provider, p]));
+    for (const meter of meters) {
+      const { meta, el, arc, label } = meter;
+      const pct = quota(map.get(meta.key));
+      if (meter.last === pct) continue;
+      meter.last = pct;
+      el.dataset.state = pct === null ? 'empty' : pct < 15 ? 'low' : pct < 40 ? 'warn' : 'normal';
+      label.textContent = pct === null ? '—' : Math.round(pct) + '%';
+      arc.setAttribute('visibility', pct > 0 ? 'visible' : 'hidden');
+      if (pct > 0) arc.setAttribute('stroke-dasharray', pct + ' 100');
+      el.title = meta.name + ' · ' + (pct === null ? '额度暂不可用' : '剩余 ' + label.textContent);
+      el.setAttribute('aria-label', el.title);
+    }
+  }
+
+  async function request(url, method = 'GET') {
+    const response = await fetch(url, { method, cache: 'no-store' });
+    if (!response.ok) throw new Error(url + ' HTTP ' + response.status);
+    return response;
+  }
+
+  function openMain() {
+    if (!sendIpc('show')) request('/api/show', 'POST').catch(() => {});
+  }
+
+  let generation = 0;
+  let press = null;
+  let rafPending = false;
+
+  async function pull() {
+    if (document.hidden) return;
+    const id = ++generation;
+    try {
+      const [trayRes, sideRes] = await Promise.all([request('/api/tray'), request('/api/dock/side')]);
+      const data = await trayRes.json();
+      const sideData = await sideRes.json();
+      if (id !== generation) return;
+      if (!press || !press.dragging) window.__setDockSide(sideData.side);
+      render(data);
+    } catch (_) {}
+  }
+
+  function finishDrag() {
+    if (!press) return;
+    const wasDragging = press.dragging;
+    press = null;
+    rafPending = false;
+    if (wasDragging) {
+      if (!sendIpc('drag_end')) request('/api/dock/snap', 'POST').catch(() => {});
+    }
+  }
+
+  inner.onpointerdown = e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    inner.setPointerCapture(e.pointerId);
+    press = { id: e.pointerId, sx: e.screenX, sy: e.screenY, dragging: false };
+  };
+
+  inner.onpointermove = e => {
+    if (!press || press.id !== e.pointerId) return;
+    if (!(e.buttons & 1)) {
+      finishDrag();
+      return;
+    }
+    if (!press.dragging) {
+      if (Math.hypot(e.screenX - press.sx, e.screenY - press.sy) <= 4) return;
+      press.dragging = true;
+      sendIpc('drag_begin');
+    }
+    if (!rafPending) {
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        if (press && press.dragging) sendIpc('drag_move');
+      });
+    }
+  };
+
+  inner.onpointerup = e => {
+    if (!press || press.id !== e.pointerId) return;
+    const wasDragging = press.dragging;
+    press = null;
+    rafPending = false;
+    if (wasDragging) {
+      if (!sendIpc('drag_end')) request('/api/dock/snap', 'POST').catch(() => {});
+    } else if (e.button === 0) {
+      openMain();
+    }
+  };
+
+  inner.onpointercancel = () => finishDrag();
+  inner.onlostpointercapture = () => finishDrag();
+  window.addEventListener('blur', () => finishDrag());
+
+  dock.onkeydown = e => {
+    if (e.target !== dock || e.repeat) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openMain();
+    }
+  };
+
+  let timer;
+  function syncVisibility() {
+    clearInterval(timer);
+    if (document.hidden) {
+      generation++;
+      return;
+    }
+    pull();
+    timer = setInterval(pull, 30000);
+  }
+
+  document.addEventListener('visibilitychange', syncVisibility);
+  syncVisibility();
+})();
+</script>
+</body>
+</html>

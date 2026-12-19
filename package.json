@@ -1,0 +1,8 @@
+{
+  "name": "token-lite-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint ui --max-warnings 0"
+  }
+}
