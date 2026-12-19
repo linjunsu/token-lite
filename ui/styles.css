@@ -520,6 +520,20 @@ html.is-maximized .win-btn .ic-restore { display: block; }
 /* 图表提示 */
 .floating-tip { position: fixed; z-index: 50; pointer-events: none; max-width: min(360px, calc(100vw - 24px)); padding: 10px 13px; background: white; border: 1px solid #dce1e8; border-radius: 10px; color: var(--text); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; box-shadow: 0 2px 5px rgb(20 30 45 / 7%), 0 8px 20px rgb(20 30 45 / 7%); }
 
+/* macOS 原生红绿灯与菜单栏视图适配 */
+html.platform-macos .win-controls,
+html.platform-macos .win-top-resize,
+html.platform-macos .win-only { display: none !important; }
+html.platform-macos .sidebar { padding-top: 48px; }
+html.platform-macos .tb-split-row { grid-template-columns: minmax(0, 1fr); }
+html.platform-macos .tb-preview-stage { min-height: 46px; padding: 6px 16px; background: linear-gradient(180deg, #2d3442 0%, #232936 100%); }
+html.platform-macos .tb-preview-widget { margin-left: auto; margin-right: 12px; }
+html.platform-macos .tb-mock-icons { display: none; }
+.tb-mac-left { display: none; align-items: center; gap: 16px; color: #dbe2ee; font-size: 14px; font-weight: 500; }
+html.platform-macos .tb-mac-left { display: inline-flex; }
+.tb-mac-bar { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 500; color: #eef2f8; }
+.tb-mac-bar img { width: 16px; height: 16px; border-radius: 4px; }
+
 /* 桌面窗口收窄 */
 @media (max-width: 1360px) {
   .filter-bar .chip-group .chip { gap: 4px; padding-inline: 8px; }

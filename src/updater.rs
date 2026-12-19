@@ -26,7 +26,17 @@ const REPO_SLUG: &str = "linjunsu/token-lite";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/linjunsu/token-lite/releases/latest";
 const RELEASE_WEB_LATEST_URL: &str = "https://github.com/linjunsu/token-lite/releases/latest";
 const ALLOWED_HTML_PREFIX: &str = "https://github.com/linjunsu/token-lite/";
-const RELEASE_ASSET_NAME: &str = "token-lite.exe";
+#[cfg(windows)]
+pub const RELEASE_ASSET_NAME: &str = "token-lite.exe";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const RELEASE_ASSET_NAME: &str = "token-lite-macos-arm64.tar.gz";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const RELEASE_ASSET_NAME: &str = "token-lite-macos-x64.tar.gz";
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+)))]
+pub const RELEASE_ASSET_NAME: &str = "token-lite.exe";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 256 * 1024;
@@ -51,9 +61,10 @@ pub struct UpdateStatus {
 
 impl UpdateStatus {
     pub fn initial(ignored_version: Option<String>) -> Self {
-        let can_self_update = std::env::current_exe()
-            .ok()
-            .is_some_and(|p| dir_is_writable(&p));
+        let can_self_update = std::env::current_exe().ok().is_some_and(|p| {
+            let target = macos_app_bundle_root(&p).unwrap_or(p);
+            dir_is_writable(&target)
+        });
         Self {
             current_version: CURRENT_VERSION.to_string(),
             status: "idle".to_string(),
@@ -262,6 +273,88 @@ fn detect_windows_system_proxy() -> Option<String> {
     None
 }
 
+/// Parses macOS `scutil --proxy` output into an HTTP/SOCKS proxy URL usable by `ureq::Proxy`.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_scutil_proxy(text: &str) -> Option<String> {
+    let mut http_en = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut https_en = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut socks_en = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
+
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPEnable" => http_en = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            "HTTPSEnable" => https_en = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "SOCKSEnable" => socks_en = val == "1",
+            "SOCKSProxy" => socks_host = val.to_string(),
+            "SOCKSPort" => socks_port = val.to_string(),
+            _ => {}
+        }
+    }
+    if https_en && !https_host.is_empty() && !https_port.is_empty() {
+        return Some(format!("http://{https_host}:{https_port}"));
+    }
+    if http_en && !http_host.is_empty() && !http_port.is_empty() {
+        return Some(format!("http://{http_host}:{http_port}"));
+    }
+    if socks_en && !socks_host.is_empty() && !socks_port.is_empty() {
+        return Some(format!("socks5://{socks_host}:{socks_port}"));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<String> {
+    let out = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_system_proxy() -> Option<String> {
+    None
+}
+
+/// Returns the enclosing `*.app` bundle root when `exe_path` is `.../Foo.app/Contents/MacOS/<bin>`.
+pub fn macos_app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|e| e.to_str()) == Some("app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn detect_proxy_url(target_url: &str) -> Option<String> {
     // Never proxy loopback requests (used by unit tests).
     if target_url.starts_with("http://127.0.0.1") || target_url.starts_with("http://localhost") {
@@ -274,10 +367,10 @@ fn detect_proxy_url(target_url: &str) -> Option<String> {
             }
         }
     }
-    detect_windows_system_proxy()
+    detect_windows_system_proxy().or_else(detect_macos_system_proxy)
 }
 
-fn build_http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
+pub fn build_http_agent(target_url: &str, timeout_secs: u64) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout_secs));
     if let Some(proxy_url) = detect_proxy_url(target_url) {
         if let Ok(p) = ureq::Proxy::new(&proxy_url) {
@@ -546,7 +639,8 @@ pub fn download_and_verify(
     Ok(())
 }
 
-/// Verifies the downloaded file is a non-empty Windows PE (`MZ`) binary whose SHA-256 matches `expected_sha256`.
+/// Verifies the downloaded payload magic (PE `MZ` on Windows, gzip `1F 8B` on macOS)
+/// and exact SHA-256 against `expected_sha256`.
 pub fn verify_staged_binary(staged_path: &Path, expected_sha256: &str) -> Result<()> {
     let want = expected_sha256.trim().to_ascii_lowercase();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -559,8 +653,17 @@ pub fn verify_staged_binary(staged_path: &Path, expected_sha256: &str) -> Result
     let mut f = File::open(staged_path).context("无法打开下载文件进行校验")?;
     let mut magic = [0u8; 2];
     f.read_exact(&mut magic).context("读取文件头失败")?;
-    if &magic != b"MZ" {
-        bail!("下载内容不是有效的 Windows 可执行文件");
+    #[cfg(target_os = "macos")]
+    {
+        if magic != [0x1f, 0x8b] {
+            bail!("下载内容不是有效的 macOS 安装归档");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if &magic != b"MZ" {
+            bail!("下载内容不是有效的 Windows 可执行文件");
+        }
     }
 
     let mut hasher = Sha256::new();
@@ -581,15 +684,108 @@ pub fn verify_staged_binary(staged_path: &Path, expected_sha256: &str) -> Result
 }
 
 pub fn staged_paths_for(current_exe: &Path) -> (PathBuf, PathBuf) {
-    let mut new_os = current_exe.as_os_str().to_os_string();
+    let base = macos_app_bundle_root(current_exe).unwrap_or_else(|| current_exe.to_path_buf());
+    let mut new_os = base.as_os_str().to_os_string();
     new_os.push(".new");
-    let mut old_os = current_exe.as_os_str().to_os_string();
+    let mut old_os = base.as_os_str().to_os_string();
     old_os.push(".old");
     (PathBuf::from(new_os), PathBuf::from(old_os))
 }
 
+#[cfg(target_os = "macos")]
+fn is_macho_binary(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xca, 0xfe, 0xba, 0xbe]
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn swap_binary_atomically(current_exe: &Path, staged_archive: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !staged_archive.is_file() {
+        bail!("待替换的新版临时文件不存在");
+    }
+    let app_root = macos_app_bundle_root(current_exe);
+    let target = app_root
+        .clone()
+        .unwrap_or_else(|| current_exe.to_path_buf());
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("无法定位程序所在目录"))?;
+    let extract_dir = parent.join(format!(".token-lite-stage-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&extract_dir);
+    fs::create_dir_all(&extract_dir).context("无法创建更新解压目录")?;
+
+    let status = Command::new("/usr/bin/tar")
+        .args([
+            "-xzf",
+            staged_archive.to_string_lossy().as_ref(),
+            "-C",
+            extract_dir.to_string_lossy().as_ref(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("解压 macOS 更新包失败")?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(staged_archive);
+        bail!("macOS 更新包解压失败");
+    }
+
+    let extracted_app = extract_dir.join("Token Lite.app");
+    let extracted_bin = extracted_app.join("Contents").join("MacOS").join("token-lite");
+    if !is_macho_binary(&extracted_bin) {
+        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(staged_archive);
+        bail!("更新包内缺少有效的 macOS 可执行文件");
+    }
+    let _ = fs::set_permissions(&extracted_bin, fs::Permissions::from_mode(0o755));
+
+    let (_, backup_old) = staged_paths_for(current_exe);
+    if backup_old.exists() {
+        if backup_old.is_dir() {
+            let _ = fs::remove_dir_all(&backup_old);
+        } else {
+            let _ = fs::remove_file(&backup_old);
+        }
+    }
+
+    let replacement_src = if app_root.is_some() {
+        extracted_app
+    } else {
+        extracted_bin
+    };
+    if let Err(err) = fs::rename(&target, &backup_old) {
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err(err).context("无法备份当前程序（请确认应用程序目录可写）");
+    }
+    if let Err(err) = fs::rename(&replacement_src, &target) {
+        let _ = fs::rename(&backup_old, &target);
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err(err).context("替换新版程序失败，已自动恢复旧版");
+    }
+    let _ = fs::remove_dir_all(&extract_dir);
+    let _ = fs::remove_file(staged_archive);
+    Ok(backup_old)
+}
+
 /// Atomically swaps `current_exe` with `staged_new` by renaming `current_exe -> .old`,
 /// then `staged_new -> current_exe`. If the second rename fails, rolls back `.old -> current_exe`.
+#[cfg(not(target_os = "macos"))]
 pub fn swap_binary_atomically(current_exe: &Path, staged_new: &Path) -> Result<PathBuf> {
     if !staged_new.is_file() {
         bail!("待替换的新版临时文件不存在");
@@ -614,7 +810,11 @@ pub fn cleanup_old_binary() {
     };
     let (staged_new, backup_old) = staged_paths_for(&exe);
     if backup_old.exists() {
-        let _ = fs::remove_file(&backup_old);
+        if backup_old.is_dir() {
+            let _ = fs::remove_dir_all(&backup_old);
+        } else {
+            let _ = fs::remove_file(&backup_old);
+        }
     }
     if staged_new.exists() {
         let _ = fs::remove_file(&staged_new);
@@ -636,6 +836,19 @@ pub fn dir_is_writable(exe_path: &Path) -> bool {
 }
 
 pub fn spawn_updated_exe(exe_path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app_root) = macos_app_bundle_root(exe_path) {
+            Command::new("/usr/bin/open")
+                .args(["-n", app_root.to_string_lossy().as_ref(), "--args", "--after-update"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("启动新版 macOS 应用失败")?;
+            return Ok(());
+        }
+    }
     let mut cmd = Command::new(exe_path);
     cmd.arg("--after-update")
         .stdin(Stdio::null())
@@ -664,6 +877,16 @@ pub fn open_release_url(url: &str) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("无法打开浏览器")?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .context("无法打开浏览器")?;
     }
@@ -741,7 +964,9 @@ mod tests {
         assert_eq!(r.version, "0.2.0");
         assert_eq!(
             r.download_url,
-            "https://github.com/linjunsu/token-lite/releases/download/v0.2.0/token-lite.exe"
+            format!(
+                "https://github.com/linjunsu/token-lite/releases/download/v0.2.0/{RELEASE_ASSET_NAME}"
+            )
         );
         assert_eq!(
             r.checksum_url,
@@ -758,14 +983,44 @@ mod tests {
     }
 
     #[test]
+    fn macos_scutil_proxy_and_bundle_root_parse_correctly() {
+        let scutil = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7898\n  HTTPSProxy : 127.0.0.1\n}\n";
+        assert_eq!(
+            parse_scutil_proxy(scutil),
+            Some("http://127.0.0.1:7898".to_string())
+        );
+        let socks_only = "<dictionary> {\n  HTTPEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        assert_eq!(
+            parse_scutil_proxy(socks_only),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(parse_scutil_proxy("<dictionary> { HTTPEnable : 0 }"), None);
+
+        assert_eq!(
+            macos_app_bundle_root(Path::new(
+                "/Applications/Token Lite.app/Contents/MacOS/token-lite"
+            )),
+            Some(PathBuf::from("/Applications/Token Lite.app"))
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/usr/local/bin/token-lite")),
+            None
+        );
+    }
+
+    #[test]
     fn verify_staged_binary_catches_hash_mismatch_and_non_pe_payload() {
         let tmp = std::env::temp_dir().join(format!("tl-upd-verify-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp);
 
-        let pe_path = tmp.join("good.exe");
-        let pe_bytes = b"MZ\x90\x00fake-pe-payload-for-test";
-        fs::write(&pe_path, pe_bytes).unwrap();
-        let good_sha = hex::encode(Sha256::digest(pe_bytes));
+        let pe_path = tmp.join(RELEASE_ASSET_NAME);
+        let payload: &[u8] = if cfg!(target_os = "macos") {
+            b"\x1f\x8b\x08\x00fake-tgz-payload-for-test"
+        } else {
+            b"MZ\x90\x00fake-pe-payload-for-test"
+        };
+        fs::write(&pe_path, payload).unwrap();
+        let good_sha = hex::encode(Sha256::digest(payload));
         assert!(verify_staged_binary(&pe_path, &good_sha).is_ok());
 
         // Corrupted hash must be rejected.
@@ -773,7 +1028,7 @@ mod tests {
         assert!(verify_staged_binary(&pe_path, &bad_sha).is_err());
 
         // HTML proxy error page must be rejected even if hash matches!
-        let html_path = tmp.join("captive.exe");
+        let html_path = tmp.join("captive.bin");
         let html_bytes = b"<html><body>502 Bad Gateway</body></html>";
         fs::write(&html_path, html_bytes).unwrap();
         let html_sha = hex::encode(Sha256::digest(html_bytes));
@@ -782,6 +1037,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn swap_binary_atomically_replaces_and_rolls_back_on_failure() {
         let tmp = std::env::temp_dir().join(format!("tl-upd-swap-{}", std::process::id()));
@@ -809,15 +1065,21 @@ mod tests {
 
     #[test]
     fn end_to_end_local_mock_release_download_verify_and_tamper_rejection() {
-        let pe_bytes = b"MZ\x90\x00token-lite-release-v9.9.9-binary".to_vec();
+        let pe_bytes: Vec<u8> = if cfg!(target_os = "macos") {
+            b"\x1f\x8b\x08\x00token-lite-release-v9.9.9-macos-tgz".to_vec()
+        } else {
+            b"MZ\x90\x00token-lite-release-v9.9.9-binary".to_vec()
+        };
         let good_sha = hex::encode(Sha256::digest(&pe_bytes));
         let bad_sha = "f".repeat(64);
+        let asset_dl_path = format!("/dl/{RELEASE_ASSET_NAME}");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let pe_clone = pe_bytes.clone();
         let good_clone = good_sha.clone();
         let bad_clone = bad_sha.clone();
+        let dl_path_clone = asset_dl_path.clone();
 
         std::thread::spawn(move || {
             for stream in listener.incoming().take(5).flatten() {
@@ -828,8 +1090,8 @@ mod tests {
                 }
                 let path = req_line.split_whitespace().nth(1).unwrap_or("/");
                 let mut s = stream;
-                let (ct, body): (&str, Vec<u8>) = match path {
-                    "/releases/latest" => (
+                let (ct, body): (&str, Vec<u8>) = if path == "/releases/latest" {
+                    (
                         "application/json",
                         json!({
                             "tag_name": "v9.9.9",
@@ -840,9 +1102,9 @@ mod tests {
                             "published_at": "2026-12-20T00:00:00Z",
                             "assets": [
                                 {
-                                    "name": "token-lite.exe",
+                                    "name": RELEASE_ASSET_NAME,
                                     "size": pe_clone.len(),
-                                    "browser_download_url": format!("http://127.0.0.1:{port}/dl/token-lite.exe")
+                                    "browser_download_url": format!("http://127.0.0.1:{port}{dl_path_clone}")
                                 },
                                 {
                                     "name": "SHA256SUMS.txt",
@@ -853,17 +1115,21 @@ mod tests {
                         })
                         .to_string()
                         .into_bytes(),
-                    ),
-                    "/dl/token-lite.exe" => ("application/octet-stream", pe_clone.clone()),
-                    "/dl/SHA256SUMS.txt" => (
+                    )
+                } else if path == dl_path_clone {
+                    ("application/octet-stream", pe_clone.clone())
+                } else if path == "/dl/SHA256SUMS.txt" {
+                    (
                         "text/plain",
-                        format!("{good_clone}  token-lite.exe\n").into_bytes(),
-                    ),
-                    "/dl/BAD_SUMS.txt" => (
+                        format!("{good_clone}  {RELEASE_ASSET_NAME}\n").into_bytes(),
+                    )
+                } else if path == "/dl/BAD_SUMS.txt" {
+                    (
                         "text/plain",
-                        format!("{bad_clone}  token-lite.exe\n").into_bytes(),
-                    ),
-                    _ => ("text/plain", b"not found".to_vec()),
+                        format!("{bad_clone}  {RELEASE_ASSET_NAME}\n").into_bytes(),
+                    )
+                } else {
+                    ("text/plain", b"not found".to_vec())
                 };
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

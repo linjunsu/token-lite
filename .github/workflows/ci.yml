@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check-windows:
+    name: Windows Test & Clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - shell: pwsh
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+
+  check-macos:
+    name: macOS Build, Test, Clippy & Smoke
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run macOS unit tests & clippy
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+      - name: Build arm64 & x64 release binaries and package .app/.dmg
+        run: |
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          bash scripts/package_macos.sh aarch64-apple-darwin arm64 "$VERSION"
+          bash scripts/package_macos.sh x86_64-apple-darwin x64 "$VERSION"
+      - name: Smoke-test native macOS binary HTTP server
+        run: |
+          TMP_DIR=$(mktemp -d)
+          "dist/macos-arm64/Token Lite.app/Contents/MacOS/token-lite" --no-gui --no-scan --data-dir "$TMP_DIR" --port 47831 &
+          PID=$!
+          trap "kill $PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:47831/api/status >/tmp/status.json; then
+              break
+            fi
+            sleep 0.25
+          done
+          cat /tmp/status.json
+          grep -q '"platform":"macos"' /tmp/status.json
+          curl -sf http://127.0.0.1:47831/api/overview?period=today >/dev/null
+          curl -sf http://127.0.0.1:47831/api/limits >/dev/null
+          curl -sf http://127.0.0.1:47831/api/taskbar/config >/dev/null
+          echo "MACOS_SMOKE_OK"
+      - name: Upload preview macOS installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-lite-macos-preview
+          path: |
+            dist/Token-Lite-macos-arm64.dmg
+            dist/Token-Lite-macos-x64.dmg
+            dist/token-lite-macos-arm64.tar.gz
+            dist/token-lite-macos-x64.tar.gz
+          retention-days: 7

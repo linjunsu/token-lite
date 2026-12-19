@@ -15,7 +15,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AgState {
@@ -33,13 +33,39 @@ struct AgSummary {
     is_subagent: bool,
 }
 
+const AG_SUBDIRS: &[&str] = &[
+    "antigravity-cli",
+    "antigravity",
+    "antigravity-ide",
+    "antigravity-insiders",
+    "antigravity-acp",
+];
+
+fn gemini_homes(home: &Path) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    if let Some(env_h) = std::env::var_os("GEMINI_CLI_HOME").filter(|v| !v.is_empty()) {
+        raw.push(PathBuf::from(env_h));
+    }
+    raw.push(home.join(".gemini"));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in raw {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 pub fn scan(conn: &Connection, pricing: &PricingTable, home: &Path) -> Result<ClientScanStats> {
-    let gemini = home.join(".gemini");
+    let homes = gemini_homes(home);
+    let summary_paths: Vec<PathBuf> = homes
+        .iter()
+        .flat_map(|g| AG_SUBDIRS.iter().map(move |sub| g.join(sub).join("conversation_summaries.db")))
+        .collect();
     let mut total = ClientScanStats::default();
-    let summaries = load_summaries(&[
-        gemini.join("antigravity-cli").join("conversation_summaries.db"),
-        gemini.join("antigravity").join("conversation_summaries.db"),
-    ]);
+    let summaries = load_summaries(&summary_paths);
 
     for (cid, s) in &summaries {
         let proj = (!s.cwd.is_empty()).then(|| db::normalize_project(&s.cwd)).flatten();
@@ -60,23 +86,26 @@ pub fn scan(conn: &Connection, pricing: &PricingTable, home: &Path) -> Result<Cl
         );
     }
 
-    for sub in ["antigravity-cli", "antigravity"] {
-        let conv_dir = gemini.join(sub).join("conversations");
-        let cs = scan_conversations_dir(conn, pricing, &conv_dir, &summaries)?;
-        total.files_total += cs.files_total;
-        total.files_scanned += cs.files_scanned;
-        total.files_skipped += cs.files_skipped;
-        total.calls_emitted += cs.calls_emitted;
+    for g in &homes {
+        for sub in AG_SUBDIRS {
+            let conv_dir = g.join(sub).join("conversations");
+            let cs = scan_conversations_dir(conn, pricing, &conv_dir, &summaries)?;
+            total.files_total += cs.files_total;
+            total.files_scanned += cs.files_scanned;
+            total.files_skipped += cs.files_skipped;
+            total.calls_emitted += cs.calls_emitted;
+        }
     }
     Ok(total)
 }
 
 pub fn sync_metadata(conn: &Connection, home: &Path) {
-    let gemini = home.join(".gemini");
-    let summaries = load_summaries(&[
-        gemini.join("antigravity-cli").join("conversation_summaries.db"),
-        gemini.join("antigravity").join("conversation_summaries.db"),
-    ]);
+    let homes = gemini_homes(home);
+    let summary_paths: Vec<PathBuf> = homes
+        .iter()
+        .flat_map(|g| AG_SUBDIRS.iter().map(move |sub| g.join(sub).join("conversation_summaries.db")))
+        .collect();
+    let summaries = load_summaries(&summary_paths);
     for (cid, s) in &summaries {
         if s.parent_id.is_empty() && !s.is_subagent && s.agent_name.is_empty() {
             continue;

@@ -2,15 +2,15 @@
   <img src="assets/icon.png" width="84" height="84" alt="Token Lite Logo" />
   <h1>Token Lite</h1>
   <p>
-    <strong>轻量级、本地优先的 AI 用量与额度桌面监控工具</strong><br />
-    <sub>4.4 MB 单文件 · 0% 空载 CPU · 原生 Win11 任务栏嵌入 · 三边零缝隙贴边小条</sub>
+    <strong>轻量级、本地优先的 AI 用量与额度桌面监控工具（Windows &amp; macOS）</strong><br />
+    <sub>单文件轻量部署 · 0% 空载 CPU · Win11 任务栏嵌入 / macOS 顶部菜单栏 · 三边零缝隙贴边小条</sub>
   </p>
 
   <p>
     <img src="https://img.shields.io/badge/Rust-2021-1f2937?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
     <img src="https://img.shields.io/badge/Windows_11-Native_Taskbar-2563eb?style=flat-square&logo=windows&logoColor=white" alt="Windows 11" />
-    <img src="https://img.shields.io/badge/Binary-4.4_MB-0f766e?style=flat-square" alt="Binary 4.4 MB" />
-    <img src="https://img.shields.io/badge/Idle_CPU-0%25-16a34a?style=flat-square" alt="0% Idle CPU" />
+    <img src="https://img.shields.io/badge/macOS-Apple_Silicon_%26_Intel-0f172a?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
+    <img src="https://img.shields.io/badge/Idle_CPU-0%25-16a34a?style=flat-square&logoColor=white" alt="0% Idle CPU" />
     <img src="https://img.shields.io/badge/Storage-Local_SQLite_WAL-475569?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" /></a>
   </p>
@@ -139,32 +139,42 @@ flowchart LR
 
 ### 直接下载（推荐）
 
-前往 [GitHub Releases](https://github.com/linjunsu/token-lite/releases/latest) 下载最新的 `token-lite.exe`（单文件约 `4.4 MB`），放进任意可写文件夹双击即可使用，无需安装运行库。
+前往 [GitHub Releases](https://github.com/linjunsu/token-lite/releases/latest) 下载对应系统的发布包：
 
-- **内置自动更新**：启动后与每 6 小时静默检测 GitHub Releases 新版本（自动适配系统代理，空载 CPU 仍为 `0%`）。检测到新版后界面顶部弹出温和提示条，点击「立即更新」自动完成 **SHA-256 校验 → 原地替换 → 重启升级**，历史账本与任务栏配置完整保留；也可随时点击左下角版本号或托盘菜单手动检查。
+- **Windows 10 / 11**：下载 `token-lite.exe`（单文件约 `4.4 MB`），放进任意可写文件夹双击即可运行。
+- **macOS（Apple Silicon M 系列 / Intel）**：下载 `Token-Lite-macos-arm64.dmg`（M 芯片）或 `Token-Lite-macos-x64.dmg`（Intel），打开后把 `Token Lite.app` 拖入「应用程序」文件夹。
+  - 开源版本暂未购买苹果付费公证，首次打开若系统提示「已损坏」或「无法验证开发者」，在终端执行一次放行命令即可正常打开：
+    ```bash
+    xattr -cr "/Applications/Token Lite.app"
+    ```
+- **内置自动更新**：Windows 与 macOS 均会在启动后与每 6 小时静默检测 GitHub Releases 新版本（自动适配 Windows 注册表代理与 macOS 系统代理，空载 CPU 仍为 `0%`）。检测到新版后界面顶部弹出温和提示条，点击「立即更新」自动完成 **SHA-256 校验 → 原子替换 → 重启升级**，历史账本与偏好完整保留；也可随时点击左下角版本号或托盘 / 菜单栏手动检查。
 
 ### 从源码构建
 
 #### 环境要求
 
-- Windows 10 / 11（推荐 Windows 11 以启用原生任务栏嵌入）
-- Rust 工具链（`rustup` + MSVC）与系统自带 WebView2 Runtime
+- **Windows**：Windows 10 / 11 + Rust 工具链（`rustup` + MSVC）+ 系统自带 WebView2 Runtime
+- **macOS**：macOS 12+ + Xcode Command Line Tools + Rust 工具链（`rustup`）
 
 #### 构建与运行
 
 ```powershell
-# 克隆仓库
+# Windows：克隆仓库并构建单文件发布版
 git clone https://github.com/linjunsu/token-lite.git
 cd token-lite
-
-# 构建单文件发布版（自动嵌入应用图标与 Win11 DPI/兼容性清单）
 cargo build --release
-
-# 启动桌面监控
 .\target\release\token-lite.exe
 ```
 
-发布产物位于 `target\release\token-lite.exe`（约 `4.4 MB`），默认仅监听本机 `127.0.0.1:47821`。
+```bash
+# macOS：构建并打包为 Token Lite.app 与 .dmg 安装包
+git clone https://github.com/linjunsu/token-lite.git
+cd token-lite
+cargo build --release --target aarch64-apple-darwin
+bash scripts/package_macos.sh aarch64-apple-darwin arm64 0.2.0
+```
+
+默认仅监听本机 `127.0.0.1:47821`，账本目录在 Windows 为 `%LOCALAPPDATA%\token-lite`，在 macOS 为 `~/Library/Application Support/token-lite`。
 
 #### 常用命令与参数
 

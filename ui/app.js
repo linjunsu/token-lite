@@ -195,9 +195,23 @@
     el('chartTip').hidden = true;
   }
 
+  function syncPlatformUi(platform) {
+    const isMac = platform === 'macos' || document.documentElement.classList.contains('platform-macos');
+    document.documentElement.classList.toggle('platform-macos', isMac);
+    if (!isMac) return;
+    VIEW_TITLE.taskbar = '菜单栏';
+    const navLbl = document.querySelector('.nav-btn[data-view="taskbar"] span');
+    if (navLbl) navLbl.textContent = '菜单栏';
+    if (state.view === 'taskbar') el('stageTitle').textContent = '菜单栏';
+    if (el('tbPreviewDesc')) el('tbPreviewDesc').textContent = '改动会立即同步到屏幕顶部菜单栏，点开菜单可唤出主窗口或快速刷新';
+    if (el('tbItemsDesc')) el('tbItemsDesc').textContent = '按勾选顺序显示在顶部菜单栏，去掉不用的项会自动收窄显示长度';
+    if (el('tbLayoutHeading')) el('tbLayoutHeading').textContent = '统计口径';
+  }
+
   function updateStatusStrip() {
     const strip = el('statusStrip');
     const st = state.status;
+    if (st && st.platform) syncPlatformUi(st.platform);
     const ov = state.overview;
     if (st && st.scanning) {
       strip.textContent = '正在后台增量扫描本地记录…';
@@ -758,11 +772,15 @@
   function renderTaskbarPanel() {
     const cfg = state.taskbarConfig;
     if (!cfg) return;
+    const isMac = (state.status && state.status.platform === 'macos') ||
+      document.documentElement.classList.contains('platform-macos');
     const dockOn = state.status ? Boolean(state.status.dock_visible) : true;
     const enBtn = el('tbEnabledBtn');
     const dkBtn = el('tbDockBtn');
     enBtn.classList.toggle('active', Boolean(cfg.enabled));
-    enBtn.textContent = cfg.enabled ? '任务栏小条：开' : '任务栏小条：关';
+    enBtn.textContent = isMac
+      ? (cfg.enabled ? '菜单栏文字：开' : '菜单栏文字：关')
+      : (cfg.enabled ? '任务栏小条：开' : '任务栏小条：关');
     dkBtn.classList.toggle('active', dockOn);
     dkBtn.textContent = dockOn ? '边缘条：开' : '边缘条：关';
 
@@ -830,7 +848,14 @@
     };
     const pal = themeColors[cfg.theme] || themeColors.brand;
 
-    if (cfg.style === 'compact') {
+    if (isMac) {
+      const parts = items.map(it => {
+        if (it.type === 'q') return `${it.short} ${it.pct === null ? '—' : Math.round(it.pct) + '%'}`;
+        return it.value;
+      });
+      const txt = cfg.enabled && parts.length ? parts.join(' · ') : '';
+      preview.innerHTML = `<span class="tb-mac-bar"><img src="/icon.png" alt="" />${txt ? `<span>${esc(txt)}</span>` : ''}</span>`;
+    } else if (cfg.style === 'compact') {
       const cols = [];
       for (let i = 0; i < items.length; i += 2) cols.push(items.slice(i, i + 2));
       preview.innerHTML = `<div class="tb-pv-cols">${cols.map((col, ci) => {
