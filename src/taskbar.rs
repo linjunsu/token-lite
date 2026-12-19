@@ -1,5 +1,5 @@
 //! Native Windows 11 taskbar monitor widget embedded directly inside `Shell_TrayWnd`.
-//! Supports customizable items, ring vs Argus-style 2-row compact layout, anchor/offset/drag positioning,
+//! Supports customizable items, ring vs 2-row compact telemetry layout, anchor/offset/drag positioning,
 //! and preset/custom colors. Zero extra WebView2 process, 0% idle CPU.
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ pub struct TaskbarConfig {
     pub anchor: String, // "right" | "left" | "custom"
     pub offset_x: i32,  // logical px horizontal fine adjustment
     pub custom_x: Option<i32>,
-    pub theme: String, // "brand" | "argus" | "mono" | "warm" | "custom"
+    pub theme: String, // "brand" | "neon" | "mono" | "warm" | "custom"
     pub text_color: String,
     pub accent_color: String,
     pub font_scale: String,   // "sm" | "md" | "lg"
@@ -58,7 +58,7 @@ impl TaskbarConfig {
         }
         if !matches!(
             self.theme.as_str(),
-            "brand" | "argus" | "mono" | "warm" | "custom"
+            "brand" | "neon" | "mono" | "warm" | "custom"
         ) {
             self.theme = "brand".to_string();
         }
@@ -747,7 +747,7 @@ mod imp {
     impl ThemePalette {
         fn for_config(cfg: &TaskbarConfig) -> Self {
             match cfg.theme.as_str() {
-                "argus" => Self {
+                "neon" => Self {
                     label_dark: argb(255, 68, 206, 245),
                     label_light: argb(255, 16, 118, 165),
                     val_dark: argb(255, 104, 224, 255),
@@ -1150,7 +1150,7 @@ mod imp {
                     let mut icon_draws: Vec<(usize, i32, i32, u8, u8, u8)> = Vec::new();
 
                     if self.config.style == "compact" {
-                        // Argus-style 2-row compact telemetry columns
+                        // 2-row compact telemetry columns
                         let mut font_lbl: *mut c_void = null_mut();
                         let mut font_val: *mut c_void = null_mut();
                         if !family.is_null() {
@@ -1622,7 +1622,7 @@ mod imp {
                 let s_style = wide(if self.config.style == "compact" {
                     "切回图标圆环样式"
                 } else {
-                    "切为双行紧凑样式（仿 Argus）"
+                    "切为双行紧凑样式"
                 });
                 let s_dock = wide("显示/隐藏边缘条");
                 let s_reset = wide("恢复默认位置");
@@ -1987,8 +1987,8 @@ mod tests {
             theme: "brand".to_string(),
             ..TaskbarConfig::default()
         };
-        cfg.apply_patch(&json!({ "theme": "argus", "quota_window": "five_hour" }));
-        assert_eq!(cfg.theme, "argus");
+        cfg.apply_patch(&json!({ "theme": "neon", "quota_window": "five_hour" }));
+        assert_eq!(cfg.theme, "neon");
         assert_eq!(cfg.quota_window, "five_hour");
         assert_eq!(cfg.anchor, "custom");
         assert_eq!(cfg.custom_x, Some(1350));

@@ -787,7 +787,7 @@
 
     const themeColors = {
       brand: { lbl: '#b6c0d0', val: '#eef2f8', col2: '#94b6ff' },
-      argus: { lbl: '#44cef5', val: '#68e0ff', col2: '#a49cff' },
+      neon: { lbl: '#44cef5', val: '#68e0ff', col2: '#a49cff' },
       mono: { lbl: '#c6ceda', val: '#f6f9fd', col2: '#e2e8f2' },
       warm: { lbl: '#e8c28a', val: '#fce0ae', col2: '#f4ac80' },
       custom: { lbl: cfg.text_color || '#eef2f8', val: cfg.accent_color || '#7ea5ff', col2: cfg.accent_color || '#7ea5ff' }
