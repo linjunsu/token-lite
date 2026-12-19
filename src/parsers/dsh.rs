@@ -54,17 +54,13 @@ fn session_file_rank(name: &str) -> Option<(u32, bool)> {
     }
     let (stem, is_zstd) = if let Some(s) = lower.strip_suffix(".jsonl.zstd") {
         (s, true)
-    } else if let Some(s) = lower.strip_suffix(".jsonl") {
-        (s, false)
     } else {
-        return None;
+        (lower.strip_suffix(".jsonl")?, false)
     };
     let ver = if stem == "session" {
         0
-    } else if let Some(rest) = stem.strip_prefix("session.v") {
-        rest.parse::<u32>().ok()?
     } else {
-        return None;
+        stem.strip_prefix("session.v")?.parse::<u32>().ok()?
     };
     Some((ver, is_zstd))
 }

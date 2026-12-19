@@ -171,14 +171,13 @@ pub fn normalize_windows_proxy(raw: &str) -> Option<String> {
             } else {
                 format!("http://{a}")
             }
-        } else if let Some(a) = socks_val {
+        } else {
+            let a = socks_val?;
             if a.contains("://") {
                 a.to_string()
             } else {
                 format!("socks5://{a}")
             }
-        } else {
-            return None;
         }
     } else if trimmed.contains("://") {
         trimmed.to_string()
