@@ -714,7 +714,11 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             Err(e) => server::Response::err(500, &e.to_string()),
         },
         ("GET", "/api/tray") => match st.open_conn() {
-            Ok(conn) => server::Response::json(&db::query_tray_summary(&conn)),
+            Ok(conn) => {
+                let mut summary = db::query_tray_summary(&conn);
+                summary.quota_window = st.taskbar_config.lock().unwrap().quota_window.clone();
+                server::Response::json(&summary)
+            }
             Err(e) => server::Response::err(500, &e.to_string()),
         },
         ("POST", "/api/refresh") => {
@@ -1133,7 +1137,12 @@ fn main() {
         let init_metrics = state
             .open_conn()
             .ok()
-            .map(|c| taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&c)))
+            .map(|c| {
+                taskbar::TaskbarMetrics::from_tray(
+                    &db::query_tray_summary(&c),
+                    &init_tb_cfg.quota_window,
+                )
+            })
             .unwrap_or_default();
         let cb_show = proxy.clone();
         let cb_ref = state.clone();
@@ -1308,7 +1317,9 @@ fn main() {
                 #[cfg(windows)]
                 if let Some(ref mut tb) = taskbar_widget {
                     if let Ok(conn) = ev_state.open_conn() {
-                        let m = taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&conn));
+                        let qw = ev_state.taskbar_config.lock().unwrap().quota_window.clone();
+                        let m =
+                            taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&conn), &qw);
                         tb.update_data(m);
                     }
                 }
@@ -1317,9 +1328,19 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::ApplyTaskbarConfig(cfg)) => {
+                let qw = cfg.quota_window.clone();
                 #[cfg(windows)]
                 if let Some(ref mut tb) = taskbar_widget {
                     tb.apply_config(cfg);
+                    if let Ok(conn) = ev_state.open_conn() {
+                        let m =
+                            taskbar::TaskbarMetrics::from_tray(&db::query_tray_summary(&conn), &qw);
+                        tb.update_data(m);
+                    }
+                }
+                let _ = qw;
+                if let Some(ref wv) = dock_webview {
+                    let _ = wv.evaluate_script("window.__pullDock&&window.__pullDock();");
                 }
             }
             Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {

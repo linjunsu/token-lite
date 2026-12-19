@@ -212,12 +212,6 @@
     strip.textContent = parts.length ? parts.join(' · ') : '只读本地账本，不改动任何原文件。';
   }
 
-  function updateSidebarPulse(tray) {
-    if (!tray) return;
-    el('pulseSpend').textContent = fmtCny(tray.today_cost_usd);
-    el('pulseTok').textContent = fmtTokens(tray.today_tokens) + ' tokens';
-  }
-
   function renderHero(ov) {
     const sp = ov.speed || {};
     let speedMain = '暂无';
@@ -227,9 +221,6 @@
       const e2e = sp.e2e_tok_s != null ? '含首字 ' + Math.round(sp.e2e_tok_s) : '';
       const ratio = sp.ttft_ratio != null ? '等首字 ' + Math.round(sp.ttft_ratio * 100) + '%' : '';
       speedSub = [e2e, ratio].filter(Boolean).join(' · ');
-      if (state.period === 'today') {
-        el('pulseSpeed').textContent = Math.round(sp.pure_tok_s) + ' t/s';
-      }
     } else if (sp.mode === 'e2e' && sp.e2e_tok_s != null) {
       speedMain = Math.round(sp.e2e_tok_s) + ' tok/s';
       speedSub = '含首字等待';
@@ -506,10 +497,19 @@
     return '<span class="speed-none">暂无测速</span>';
   }
 
+  function renderCacheCell(pct) {
+    if (pct == null || Number.isNaN(Number(pct))) return '<span class="speed-none">—</span>';
+    const v = Number(pct);
+    const txt = v.toFixed(1) + '%';
+    if (v >= 75) return `<span class="cache-high">${txt}</span>`;
+    if (v < 40) return `<span class="cache-low">${txt}</span>`;
+    return `<span>${txt}</span>`;
+  }
+
   function renderSessions(data) {
     const tbody = el('sessionsBody');
     if (!data.items || !data.items.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">没有匹配的会话记录</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-cell">没有匹配的会话记录</td></tr>';
       el('sessionsPager').innerHTML = '';
       return;
     }
@@ -526,6 +526,7 @@
         <td class="cell-proj" title="${esc(s.project_label || '未归类')}">${esc(s.project_label || '未归类')}</td>
         <td class="cell-model" title="${esc(s.model)}">${esc(s.model)}</td>
         <td class="num">${esc(fmtTokens(s.total_tokens))}</td>
+        <td class="num">${renderCacheCell(s.cache_hit_pct)}</td>
         <td class="num">${esc(fmtCny(s.cost_usd))}</td>
         <td class="num">${renderSpeedCell(s.speed)}</td>
         <td class="num">${esc(fmtRelative(s.last_used_at_ms))}</td>
@@ -548,6 +549,7 @@
               <td class="cell-title" title="${esc(ch.title)}">${esc(ch.title)}</td>
               <td class="cell-model" title="${esc(ch.model)}">${esc(ch.model)}</td>
               <td class="num">${esc(fmtTokens(ch.total_tokens))}</td>
+              <td class="num">${renderCacheCell(ch.cache_hit_pct)}</td>
               <td class="num">${esc(fmtCny(ch.cost_usd))}</td>
               <td class="num">${renderSpeedCell(ch.speed)}</td>
             </tr>`).join('');
@@ -557,7 +559,7 @@
             </div>`;
           }
         }
-        rows.push(`<tr class="detail-row"><td colspan="8">
+        rows.push(`<tr class="detail-row"><td colspan="9">
           <div class="detail-grid">
             <div class="detail-item"><span>纯吐字速度（扣首字）</span><strong>${esc(pureTxt)}</strong></div>
             <div class="detail-item"><span>含首字速度（端到端）</span><strong>${esc(e2eTxt)}</strong></div>
@@ -681,7 +683,6 @@
     state.limits = lim.items || [];
     state.tray = tray;
     updateStatusStrip();
-    updateSidebarPulse(tray);
     renderHero(ov);
     renderQuotaStrip(state.limits);
     renderDailyChart(ov.daily30 || []);
@@ -735,6 +736,9 @@
       const k = btn.getAttribute('data-key');
       btn.classList.toggle('active', Boolean(cfg[k]));
     });
+    document.querySelectorAll('#tbQuotaWindowTabs .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-qwin') === (cfg.quota_window || 'weekly'));
+    });
     document.querySelectorAll('#tbStyleTabs .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-style') === cfg.style);
     });
@@ -757,15 +761,23 @@
     preview.classList.toggle('off', !cfg.enabled);
     const tray = state.tray || {};
     const limMap = new Map((tray.limits || state.limits || []).map(p => [p.provider, p]));
-    const minRem = key => {
+    const qMode = cfg.quota_window || 'weekly';
+    const pickRem = key => {
       const p = limMap.get(key);
       if (!p || p.status !== 'ok' || !p.windows || !p.windows.length) return null;
-      return Math.min(...p.windows.map(w => Number(w.remaining_pct || 0)));
+      const minOf = arr => {
+        const vals = arr.map(w => Number(w.remaining_pct)).filter(Number.isFinite);
+        return vals.length ? Math.max(0, Math.min(100, ...vals)) : null;
+      };
+      let v = null;
+      if (qMode === 'five_hour') v = minOf(p.windows.filter(w => /5\s*小时|5h|session/i.test(String(w.label || ''))));
+      else if (qMode !== 'min') v = minOf(p.windows.filter(w => /7\s*天|weekly|7d/i.test(String(w.label || ''))));
+      return v !== null ? v : minOf(p.windows);
     };
     const items = [];
-    if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: minRem('claude'), col: '#e08b66' });
-    if (cfg.show_codex) items.push({ type: 'q', key: 'codex', short: 'Codex', pct: minRem('codex'), col: '#64ccbd' });
-    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'AG', pct: minRem('antigravity'), col: '#7ea5ff' });
+    if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: pickRem('claude'), col: '#e08b66' });
+    if (cfg.show_codex) items.push({ type: 'q', key: 'codex', short: 'Codex', pct: pickRem('codex'), col: '#64ccbd' });
+    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'AG', pct: pickRem('antigravity'), col: '#7ea5ff' });
     if (cfg.show_today_cost) items.push({ type: 's', label: '今日', value: fmtCny(tray.today_cost_usd || 0) });
     if (cfg.show_today_tokens) items.push({ type: 's', label: '用量', value: fmtTokens(tray.today_tokens || 0) });
     if (cfg.show_speed) {
@@ -854,27 +866,6 @@
     loadCurrentView();
   }
 
-  async function triggerRefresh() {
-    const btn = el('refreshBtn');
-    const txt = el('refreshBtnText');
-    btn.disabled = true;
-    txt.textContent = '扫描中';
-    try {
-      await apiPost('/api/refresh');
-      for (let i = 0; i < 40; i++) {
-        await new Promise(r => setTimeout(r, 400));
-        const st = await apiGet('/api/status');
-        state.status = st;
-        updateStatusStrip();
-        if (!st.scanning) break;
-      }
-      await loadCurrentView();
-    } finally {
-      btn.disabled = false;
-      txt.textContent = '刷新';
-    }
-  }
-
   async function triggerLimitsRefresh() {
     const btn = el('refreshLimitsBtn');
     btn.disabled = true;
@@ -961,12 +952,7 @@
   });
 
   el('gotoLimitsBtn').addEventListener('click', () => switchView('limits'));
-  el('refreshBtn').addEventListener('click', triggerRefresh);
   el('refreshLimitsBtn').addEventListener('click', triggerLimitsRefresh);
-  el('dockToggleBtn').addEventListener('click', async () => {
-    await apiPost('/api/dock/toggle');
-    if (state.view === 'taskbar') loadTaskbar();
-  });
 
   el('tbEnabledBtn').addEventListener('click', () => {
     if (!state.taskbarConfig) return;
@@ -982,6 +968,9 @@
       const k = btn.getAttribute('data-key');
       saveTaskbarConfig({ [k]: !state.taskbarConfig[k] });
     });
+  });
+  document.querySelectorAll('#tbQuotaWindowTabs .seg-btn').forEach(btn => {
+    btn.addEventListener('click', () => saveTaskbarConfig({ quota_window: btn.getAttribute('data-qwin') }));
   });
   document.querySelectorAll('#tbStyleTabs .seg-btn').forEach(btn => {
     btn.addEventListener('click', () => saveTaskbarConfig({ style: btn.getAttribute('data-style') }));

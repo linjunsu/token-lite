@@ -139,24 +139,38 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
     return { meta, el, arc: el.querySelector('.arc'), label: el.querySelector('.pct'), last: undefined };
   });
 
-  function quota(p) {
+  function pickQuota(p, mode) {
     if (p?.status !== 'ok' || !p.windows?.length) return null;
-    const values = p.windows.map(w => w.remaining_pct).filter(Number.isFinite);
-    return values.length ? Math.max(0, Math.min(100, ...values)) : null;
+    const isWeekly = lbl => /7\s*天|weekly|7d/i.test(String(lbl || ''));
+    const isFiveHour = lbl => /5\s*小时|5h|session/i.test(String(lbl || ''));
+    const minOf = arr => {
+      const vals = arr.map(w => w.remaining_pct).filter(Number.isFinite);
+      return vals.length ? Math.max(0, Math.min(100, ...vals)) : null;
+    };
+    let v = null;
+    if (mode === 'five_hour') v = minOf(p.windows.filter(w => isFiveHour(w.label)));
+    else if (mode !== 'min') v = minOf(p.windows.filter(w => isWeekly(w.label)));
+    return v !== null ? v : minOf(p.windows);
   }
 
   function render(data) {
+    const mode = data.quota_window || 'weekly';
     const map = new Map((data.limits || []).map(p => [p.provider, p]));
     for (const meter of meters) {
       const { meta, el, arc, label } = meter;
-      const pct = quota(map.get(meta.key));
-      if (meter.last === pct) continue;
-      meter.last = pct;
+      const p = map.get(meta.key);
+      const pct = pickQuota(p, mode);
+      const sig = mode + ':' + pct + ':' + (p?.windows?.length || 0);
+      if (meter.last === sig) continue;
+      meter.last = sig;
       el.dataset.state = pct === null ? 'empty' : pct < 15 ? 'low' : pct < 40 ? 'warn' : 'normal';
       label.textContent = pct === null ? '—' : Math.round(pct) + '%';
       arc.setAttribute('visibility', pct > 0 ? 'visible' : 'hidden');
       if (pct > 0) arc.setAttribute('stroke-dasharray', pct + ' 100');
-      el.title = meta.name + ' · ' + (pct === null ? '额度暂不可用' : '剩余 ' + label.textContent);
+      const detail = p?.status === 'ok' && p.windows?.length
+        ? p.windows.slice(0, 2).map(w => `${w.label} ${Number(w.remaining_pct || 0).toFixed(1)}%`).join(' / ')
+        : '额度暂不可用';
+      el.title = meta.name + ' · ' + detail;
       el.setAttribute('aria-label', el.title);
     }
   }

@@ -54,28 +54,6 @@
           <span>任务栏</span>
         </button>
       </nav>
-
-      <div class="sidebar-spacer"></div>
-
-      <div class="mini-pulse" id="sidebarPulse">
-        <div class="mini-pulse-label">今日实时速览</div>
-        <div class="mini-pulse-val" id="pulseSpend">—</div>
-        <div class="mini-pulse-row">
-          <span id="pulseTok">— tokens</span>
-          <span class="pulse-speed" id="pulseSpeed">—</span>
-        </div>
-      </div>
-
-      <div class="sidebar-actions">
-        <button type="button" class="side-act" id="dockToggleBtn">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
-          <span>边缘条</span>
-        </button>
-        <button type="button" class="side-act primary" id="refreshBtn">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
-          <span id="refreshBtnText">刷新</span>
-        </button>
-      </div>
     </aside>
 
     <div class="content-pane">
@@ -169,6 +147,7 @@
                 <option value="recent">最近活跃</option>
                 <option value="cost">花费最高</option>
                 <option value="tokens">Token 最多</option>
+                <option value="cache">缓存命中最高</option>
                 <option value="speed">纯吐字最快</option>
               </select>
               <button type="button" class="chip" id="subagentToggle" title="默认将子会话合并计入主会话">仅主会话</button>
@@ -183,6 +162,7 @@
                     <th>项目</th>
                     <th>模型</th>
                     <th class="num">Token</th>
+                    <th class="num">缓存命中</th>
                     <th class="num">花费</th>
                     <th class="num">纯吐字</th>
                     <th class="num">活跃</th>
@@ -269,6 +249,14 @@
             <section class="panel">
               <div class="panel-head">
                 <h2>版式与位置</h2>
+              </div>
+              <div class="tb-form-row">
+                <span class="tb-label">额度口径</span>
+                <div class="seg-group" id="tbQuotaWindowTabs">
+                  <button type="button" class="seg-btn" data-qwin="weekly">7 天周额度</button>
+                  <button type="button" class="seg-btn" data-qwin="five_hour">5 小时窗口</button>
+                  <button type="button" class="seg-btn" data-qwin="min">最紧窗口</button>
+                </div>
               </div>
               <div class="tb-form-row">
                 <span class="tb-label">显示版式</span>

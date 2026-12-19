@@ -204,6 +204,7 @@ pub struct SessionItem {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    pub cache_hit_pct: Option<f64>,
     pub cost_usd: f64,
     pub last_used_at_ms: i64,
     pub call_count: u64,
@@ -221,6 +222,7 @@ pub struct SessionChild {
     pub agent_role: String,
     pub model: String,
     pub total_tokens: u64,
+    pub cache_hit_pct: Option<f64>,
     pub cost_usd: f64,
     pub call_count: u64,
     pub last_used_at_ms: i64,
@@ -253,6 +255,7 @@ pub struct TraySummary {
     pub today_tokens: u64,
     pub today_pure_tok_s: Option<f64>,
     pub limits: Vec<ProviderLimits>,
+    pub quota_window: String,
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
@@ -981,6 +984,7 @@ pub fn query_sessions(conn: &Connection, q: &SessionQuery<'_>) -> Result<Session
     let order_sql = match sort {
         "cost" => "cost_sum DESC",
         "tokens" => "tot_sum DESC",
+        "cache" => "CASE WHEN (in_sum + cr_sum + cw_sum) > 0 THEN cr_sum * 100.0 / (in_sum + cr_sum + cw_sum) ELSE -1.0 END DESC, tot_sum DESC",
         "speed" => "CASE WHEN st_ms > 0 AND st_out > 0 THEN st_out * 1000.0 / st_ms WHEN e2e_ms > 0 AND e2e_out > 0 THEN e2e_out * 1000.0 / e2e_ms ELSE 0 END DESC",
         _ => "last_ts DESC",
     };
@@ -1009,10 +1013,10 @@ pub fn query_sessions(conn: &Connection, q: &SessionQuery<'_>) -> Result<Session
            COALESCE(NULLIF(p.project_label, ''), NULLIF(MAX(s.project_label), ''), '') AS proj_label,
            COALESCE(NULLIF(p.last_model, ''), MAX(c.model)) AS disp_model,
            SUM(c.input_tokens + c.output_tokens + c.cache_read_tokens + c.cache_write_tokens) AS tot_sum,
-           SUM(c.input_tokens),
+           SUM(c.input_tokens) AS in_sum,
            SUM(c.output_tokens),
-           SUM(c.cache_read_tokens),
-           SUM(c.cache_write_tokens),
+           SUM(c.cache_read_tokens) AS cr_sum,
+           SUM(c.cache_write_tokens) AS cw_sum,
            SUM(c.cost_usd) AS cost_sum,
            MAX(c.last_ts_ms) AS last_ts,
            SUM(c.call_count) AS call_n,
@@ -1048,6 +1052,13 @@ pub fn query_sessions(conn: &Connection, q: &SessionQuery<'_>) -> Result<Session
     let items = stmt
         .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
             let cnt = r.get::<_, i64>(12)?.max(0) as u64;
+            let input_tokens = r.get::<_, i64>(6)?.max(0) as u64;
+            let output_tokens = r.get::<_, i64>(7)?.max(0) as u64;
+            let cache_read_tokens = r.get::<_, i64>(8)?.max(0) as u64;
+            let cache_write_tokens = r.get::<_, i64>(9)?.max(0) as u64;
+            let denom_in = input_tokens + cache_read_tokens + cache_write_tokens;
+            let cache_hit_pct = (denom_in > 0)
+                .then(|| (cache_read_tokens as f64) * 100.0 / (denom_in as f64));
             Ok(SessionItem {
                 client: r.get(0)?,
                 session_id: r.get(1)?,
@@ -1055,10 +1066,11 @@ pub fn query_sessions(conn: &Connection, q: &SessionQuery<'_>) -> Result<Session
                 project_label: r.get(3)?,
                 model: r.get(4)?,
                 total_tokens: r.get::<_, i64>(5)?.max(0) as u64,
-                input_tokens: r.get::<_, i64>(6)?.max(0) as u64,
-                output_tokens: r.get::<_, i64>(7)?.max(0) as u64,
-                cache_read_tokens: r.get::<_, i64>(8)?.max(0) as u64,
-                cache_write_tokens: r.get::<_, i64>(9)?.max(0) as u64,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cache_hit_pct,
                 cost_usd: r.get(10)?,
                 last_used_at_ms: r.get(11)?,
                 call_count: cnt,
@@ -1114,7 +1126,10 @@ pub fn query_session_children(
            SUM(c.stream_output_tokens),
            SUM(c.ttft_ms),
            SUM(c.stream_samples),
-           SUM(c.e2e_samples)
+           SUM(c.e2e_samples),
+           SUM(c.input_tokens),
+           SUM(c.cache_read_tokens),
+           SUM(c.cache_write_tokens)
          FROM sessions s
          JOIN rollup c ON c.client = s.client AND c.session_id = s.session_id
          WHERE s.client = ?1 AND s.parent_session_id = ?2 {day_cond}
@@ -1124,12 +1139,18 @@ pub fn query_session_children(
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| {
         let cnt = r.get::<_, i64>(6)?.max(0) as u64;
+        let inp = r.get::<_, i64>(15)?.max(0) as u64;
+        let cr = r.get::<_, i64>(16)?.max(0) as u64;
+        let cw = r.get::<_, i64>(17)?.max(0) as u64;
+        let denom_in = inp + cr + cw;
+        let cache_hit_pct = (denom_in > 0).then(|| (cr as f64) * 100.0 / (denom_in as f64));
         Ok(SessionChild {
             session_id: r.get(0)?,
             title: r.get(1)?,
             agent_role: r.get(2)?,
             model: r.get(3)?,
             total_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+            cache_hit_pct,
             cost_usd: r.get(5)?,
             call_count: cnt,
             last_used_at_ms: r.get(7)?,
@@ -1237,6 +1258,7 @@ pub fn query_tray_summary(conn: &Connection) -> TraySummary {
         today_tokens: tokens.max(0) as u64,
         today_pure_tok_s,
         limits: load_limits(conn),
+        quota_window: "weekly".to_string(),
     }
 }
 
@@ -1358,5 +1380,76 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(b.0, c.0);
         assert_eq!(a.1, "workbench");
+    }
+
+    #[test]
+    fn session_cache_hit_pct_and_sort_work_for_parent_and_children() {
+        let mut conn = open_db(Path::new(":memory:")).unwrap();
+        let day = Local::now().format("%Y-%m-%d").to_string();
+        for (sid, parent, title) in [
+            ("s_low", None, "低缓存"),
+            ("s_high", None, "高缓存"),
+            ("s_child", Some("s_high"), "子代理"),
+        ] {
+            upsert_session(
+                &conn,
+                &SessionPatch {
+                    client: "antigravity".into(),
+                    session_id: sid.into(),
+                    title: Some(title.into()),
+                    is_subagent: Some(parent.is_some()),
+                    parent_session_id: parent.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let mk = |key: &str, sid: &str, inp: u64, cr: u64, cw: u64| CallRecord {
+            call_key: key.into(),
+            client: "antigravity".into(),
+            session_id: sid.into(),
+            day: day.clone(),
+            ts_ms: 1000,
+            model: "gemini-4-neon".into(),
+            input_tokens: inp,
+            output_tokens: 100,
+            reasoning_tokens: 0,
+            cache_read_tokens: cr,
+            cache_write_tokens: cw,
+            cost_usd: 0.01,
+            e2e_duration_ms: 0,
+            e2e_output_tokens: 0,
+            stream_duration_ms: 0,
+            stream_output_tokens: 0,
+            ttft_ms: 0,
+            has_stream_timing: false,
+        };
+        insert_call_ignore(&conn, &mk("k1", "s_low", 800, 200, 0)).unwrap();
+        insert_call_ignore(&conn, &mk("k2", "s_high", 100, 900, 0)).unwrap();
+        insert_call_ignore(&conn, &mk("k3", "s_child", 200, 800, 0)).unwrap();
+        sync_rollups(&mut conn).unwrap();
+
+        let res = query_sessions(
+            &conn,
+            &SessionQuery {
+                period: "all",
+                client_filter: "all",
+                query: "",
+                sort: "cache",
+                page: 1,
+                page_size: 20,
+                include_subagents: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].session_id, "s_high");
+        assert!((res.items[0].cache_hit_pct.unwrap() - 85.0).abs() < 0.01);
+        assert_eq!(res.items[1].session_id, "s_low");
+        assert!((res.items[1].cache_hit_pct.unwrap() - 20.0).abs() < 0.01);
+
+        let kids = query_session_children(&conn, "antigravity", "s_high", "all").unwrap();
+        assert_eq!(kids.len(), 1);
+        assert!((kids[0].cache_hit_pct.unwrap() - 80.0).abs() < 0.01);
     }
 }

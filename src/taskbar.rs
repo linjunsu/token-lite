@@ -21,7 +21,8 @@ pub struct TaskbarConfig {
     pub theme: String, // "brand" | "argus" | "mono" | "warm" | "custom"
     pub text_color: String,
     pub accent_color: String,
-    pub font_scale: String, // "sm" | "md" | "lg"
+    pub font_scale: String,   // "sm" | "md" | "lg"
+    pub quota_window: String, // "weekly" | "five_hour" | "min"
 }
 
 impl Default for TaskbarConfig {
@@ -42,6 +43,7 @@ impl Default for TaskbarConfig {
             text_color: "#EEF2F8".to_string(),
             accent_color: "#7EA5FF".to_string(),
             font_scale: "md".to_string(),
+            quota_window: "weekly".to_string(),
         }
     }
 }
@@ -62,6 +64,9 @@ impl TaskbarConfig {
         }
         if !matches!(self.font_scale.as_str(), "sm" | "md" | "lg") {
             self.font_scale = "md".to_string();
+        }
+        if !matches!(self.quota_window.as_str(), "weekly" | "five_hour" | "min") {
+            self.quota_window = "weekly".to_string();
         }
         self.offset_x = self.offset_x.clamp(-800, 800);
         if !is_hex_color(&self.text_color) {
@@ -148,6 +153,9 @@ impl TaskbarConfig {
         if let Some(v) = obj.get("font_scale").and_then(|x| x.as_str()) {
             self.font_scale = v.to_string();
         }
+        if let Some(v) = obj.get("quota_window").and_then(|x| x.as_str()) {
+            self.quota_window = v.to_string();
+        }
         *self = self.clone().sanitized();
     }
 }
@@ -155,6 +163,48 @@ impl TaskbarConfig {
 fn is_hex_color(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+fn min_finite<I: Iterator<Item = f64>>(it: I) -> Option<f64> {
+    it.filter(|v| v.is_finite())
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |m| m.min(v))))
+        .map(|v| v.clamp(0.0, 100.0))
+}
+
+fn is_weekly_label(label: &str) -> bool {
+    let low = label.to_ascii_lowercase();
+    label.contains("7 天") || low.contains("weekly") || low.contains("7d")
+}
+
+fn is_five_hour_label(label: &str) -> bool {
+    let low = label.to_ascii_lowercase();
+    label.contains("5 小时") || low.contains("5h") || low.contains("session")
+}
+
+/// Select the displayed quota percentage for a provider according to user mode:
+/// - `"weekly"` (default): lowest 7-day weekly window, falling back to lowest overall window.
+/// - `"five_hour"`: lowest 5-hour window, falling back to lowest overall window.
+/// - `"min"`: lowest across all active windows.
+pub fn pick_provider_quota(p: &crate::db::ProviderLimits, mode: &str) -> Option<f64> {
+    if p.status != "ok" || p.windows.is_empty() {
+        return None;
+    }
+    let preferred = match mode {
+        "five_hour" => min_finite(
+            p.windows
+                .iter()
+                .filter(|w| is_five_hour_label(&w.label))
+                .map(|w| w.remaining_pct),
+        ),
+        "min" => None,
+        _ => min_finite(
+            p.windows
+                .iter()
+                .filter(|w| is_weekly_label(&w.label))
+                .map(|w| w.remaining_pct),
+        ),
+    };
+    preferred.or_else(|| min_finite(p.windows.iter().map(|w| w.remaining_pct)))
 }
 
 #[cfg(windows)]
@@ -649,20 +699,10 @@ mod imp {
     }
 
     impl TaskbarMetrics {
-        pub fn from_tray(t: &TraySummary) -> Self {
+        pub fn from_tray(t: &TraySummary, quota_window: &str) -> Self {
             let pick = |key: &str| -> Option<f64> {
                 let p = t.limits.iter().find(|x| x.provider == key)?;
-                if p.status != "ok" || p.windows.is_empty() {
-                    return None;
-                }
-                p.windows
-                    .iter()
-                    .map(|w| w.remaining_pct)
-                    .filter(|v| v.is_finite())
-                    .fold(None, |acc: Option<f64>, v| {
-                        Some(acc.map_or(v, |m| m.min(v)))
-                    })
-                    .map(|v| v.clamp(0.0, 100.0))
+                super::pick_provider_quota(p, quota_window)
             };
             Self {
                 claude: pick("claude"),
@@ -1934,7 +1974,8 @@ pub use imp::{TaskbarCallbacks, TaskbarMetrics, TaskbarWidget};
 
 #[cfg(test)]
 mod tests {
-    use super::TaskbarConfig;
+    use super::{pick_provider_quota, TaskbarConfig};
+    use crate::db::{LimitWindow, ProviderLimits};
     use serde_json::json;
 
     #[test]
@@ -1946,10 +1987,60 @@ mod tests {
             theme: "brand".to_string(),
             ..TaskbarConfig::default()
         };
-        cfg.apply_patch(&json!({ "theme": "argus" }));
+        cfg.apply_patch(&json!({ "theme": "argus", "quota_window": "five_hour" }));
         assert_eq!(cfg.theme, "argus");
+        assert_eq!(cfg.quota_window, "five_hour");
         assert_eq!(cfg.anchor, "custom");
         assert_eq!(cfg.custom_x, Some(1350));
         assert_eq!(cfg.offset_x, 20);
+    }
+
+    #[test]
+    fn pick_provider_quota_respects_weekly_vs_five_hour_and_fallback() {
+        let ag = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "cli".into(),
+            status: "ok".into(),
+            message: None,
+            updated_at_ms: 0,
+            windows: vec![
+                LimitWindow {
+                    label: "Gemini Models · 7 天".into(),
+                    remaining_pct: 67.8,
+                    used_pct: 32.2,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Gemini Models · 5 小时".into(),
+                    remaining_pct: 64.6,
+                    used_pct: 35.4,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Claude and GPT models · 7 天".into(),
+                    remaining_pct: 99.8,
+                    used_pct: 0.2,
+                    reset_at_ms: None,
+                },
+            ],
+        };
+        assert_eq!(pick_provider_quota(&ag, "weekly"), Some(67.8));
+        assert_eq!(pick_provider_quota(&ag, "five_hour"), Some(64.6));
+        assert_eq!(pick_provider_quota(&ag, "min"), Some(64.6));
+
+        let codex_weekly_only = ProviderLimits {
+            provider: "codex".into(),
+            source: "oauth".into(),
+            status: "ok".into(),
+            message: None,
+            updated_at_ms: 0,
+            windows: vec![LimitWindow {
+                label: "7 天窗口".into(),
+                remaining_pct: 6.0,
+                used_pct: 94.0,
+                reset_at_ms: None,
+            }],
+        };
+        assert_eq!(pick_provider_quota(&codex_weekly_only, "five_hour"), Some(6.0));
     }
 }
