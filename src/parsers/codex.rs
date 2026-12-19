@@ -40,7 +40,10 @@ struct ThreadMeta {
 }
 
 pub fn scan(conn: &Connection, pricing: &PricingTable, home: &Path) -> Result<ClientScanStats> {
-    let codex_home = home.join(".codex");
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
     let roots = [codex_home.join("sessions"), codex_home.join("archived_sessions")];
     let titles = load_thread_titles(&codex_home);
     let mut stats = scan_dirs(conn, pricing, &roots)?;

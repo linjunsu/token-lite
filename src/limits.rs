@@ -3,8 +3,10 @@
 
 use crate::db::{LimitWindow, ProviderLimits};
 use crate::parsers::{home_dir, parse_ts_ms};
+use crate::updater;
 use chrono::Local;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -52,34 +54,97 @@ fn make_window(label: &str, used_pct_raw: f64, reset_at_ms: Option<i64>) -> Limi
     }
 }
 
-fn fetch_claude(home: &Path) -> ProviderLimits {
-    let cred_path = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"))
-        .join(".credentials.json");
-    let Ok(raw) = fs::read_to_string(&cred_path) else {
-        return err_limits("claude", "oauth", "unavailable", "未找到 Claude 登录凭据");
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return err_limits("claude", "oauth", "error", "Claude 凭据格式无法读取");
-    };
-    let token = val
-        .get("claudeAiOauth")
+#[cfg(target_os = "macos")]
+fn read_macos_keychain(service: &str) -> Option<String> {
+    let out = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_macos_keychain(_service: &str) -> Option<String> {
+    None
+}
+
+fn claude_keychain_services(custom_config_dir: Option<&Path>) -> Vec<String> {
+    let mut services = Vec::new();
+    if let Some(dir) = custom_config_dir {
+        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let hash = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+        services.push(format!("Claude Code-credentials-{}", &hash[..8]));
+    }
+    services.push("Claude Code-credentials".to_string());
+    services
+}
+
+fn extract_claude_access_token(raw: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    val.get("claudeAiOauth")
         .or_else(|| val.get("oauth"))
         .unwrap_or(&val)
         .get("accessToken")
         .and_then(|x| x.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let Some(access_token) = token else {
-        return err_limits("claude", "oauth", "unavailable", "Claude 未登录或令牌缺失");
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_claude_access_token(home: &Path) -> Result<String, (&'static str, &'static str)> {
+    let custom_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    // On macOS, Claude Code keeps durable OAuth credentials in Keychain and may leave stale files behind.
+    if cfg!(target_os = "macos") {
+        for svc in claude_keychain_services(custom_dir.as_deref()) {
+            if let Some(raw) = read_macos_keychain(&svc) {
+                if let Some(tok) = extract_claude_access_token(&raw) {
+                    return Ok(tok);
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(dir) = custom_dir {
+        candidates.push(dir.join(".credentials.json"));
+    }
+    candidates.push(home.join(".claude").join(".credentials.json"));
+    candidates.push(home.join(".config").join("claude").join(".credentials.json"));
+
+    let mut saw_file = false;
+    for p in candidates {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            saw_file = true;
+            if let Some(tok) = extract_claude_access_token(&raw) {
+                return Ok(tok);
+            }
+        }
+    }
+    if saw_file {
+        Err(("unavailable", "Claude 未登录或令牌缺失"))
+    } else {
+        Err(("unavailable", "未找到 Claude 登录凭据"))
+    }
+}
+
+fn fetch_claude(home: &Path) -> ProviderLimits {
+    let access_token = match read_claude_access_token(home) {
+        Ok(t) => t,
+        Err((status, msg)) => return err_limits("claude", "oauth", status, msg),
     };
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(12))
-        .build();
+    let url = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
+    let agent = updater::build_http_agent(url, 12);
     let resp = agent
-        .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
+        .get(url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("anthropic-beta", "oauth-2025-04-20")
         .set("Accept", "application/json")
@@ -197,22 +262,39 @@ fn fetch_codex(home: &Path) -> ProviderLimits {
     err_limits("codex", "oauth", "error", http_msg)
 }
 
-fn fetch_codex_http(codex_home: &Path) -> Result<ProviderLimits, String> {
-    let auth_path = codex_home.join("auth.json");
-    let raw = fs::read_to_string(&auth_path).map_err(|_| "未找到 Codex 登录凭据".to_string())?;
-    let val: Value = serde_json::from_str(&raw).map_err(|_| "Codex 凭据格式无法读取".to_string())?;
+fn extract_codex_tokens(raw: &str) -> Option<(String, Option<String>)> {
+    let val: Value = serde_json::from_str(raw).ok()?;
     let tokens = val.get("tokens").unwrap_or(&val);
     let access_token = tokens
         .get("access_token")
         .and_then(|x| x.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Codex 令牌缺失".to_string())?;
+        .filter(|s| !s.is_empty())?
+        .to_string();
     let account_id = tokens
         .get("account_id")
         .and_then(|x| x.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((access_token, account_id))
+}
+
+fn fetch_codex_http(codex_home: &Path) -> Result<ProviderLimits, String> {
+    let auth_path = codex_home.join("auth.json");
+    let creds = fs::read_to_string(&auth_path)
+        .ok()
+        .and_then(|raw| extract_codex_tokens(&raw))
+        .or_else(|| {
+            if cfg!(target_os = "macos") {
+                read_macos_keychain("Codex Auth").and_then(|raw| extract_codex_tokens(&raw))
+            } else {
+                None
+            }
+        });
+    let Some((access_token, account_id)) = creds else {
+        return Err("未找到 Codex 登录凭据".to_string());
+    };
 
     let base = codex_base_url(codex_home);
     let path = if base.contains("/backend-api") {
@@ -220,15 +302,14 @@ fn fetch_codex_http(codex_home: &Path) -> Result<ProviderLimits, String> {
     } else {
         "/api/codex/usage"
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(12))
-        .build();
+    let full_url = format!("{base}{path}");
+    let agent = updater::build_http_agent(&full_url, 12);
     let mut req = agent
-        .get(&format!("{base}{path}"))
+        .get(&full_url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Accept", "application/json")
         .set("User-Agent", "token-lite/0.1");
-    if let Some(aid) = account_id {
+    if let Some(ref aid) = account_id {
         req = req.set("chatgpt-account-id", aid);
     }
 
@@ -370,10 +451,22 @@ fn find_agy_exe(home: &Path) -> Option<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local).join("agy").join("bin"));
     }
+    // GUI apps launched from Finder/Spotlight on macOS do not inherit shell PATH from ~/.zshrc.
     dirs.push(home.join(".local").join("bin"));
+    dirs.push(home.join(".antigravity").join("bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from(
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+    ));
 
+    let names: &[&str] = if cfg!(windows) {
+        &["agy.exe", "agy.EXE", "agy"]
+    } else {
+        &["agy"]
+    };
     for d in dirs {
-        for name in ["agy.exe", "agy.EXE", "agy"] {
+        for name in names {
             let p = d.join(name);
             if p.is_file() {
                 return Some(p);
@@ -434,7 +527,7 @@ fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
 
 fn fetch_antigravity(home: &Path) -> ProviderLimits {
     let Some(exe) = find_agy_exe(home) else {
-        return err_limits("antigravity", "cli", "unavailable", "未找到 agy.exe");
+        return err_limits("antigravity", "cli", "unavailable", "未找到 agy 命令");
     };
     let Some(ver_raw) = run_cmd_timeout(&exe, &["--version"], Duration::from_secs(4)) else {
         return err_limits("antigravity", "cli", "error", "无法读取 agy 版本");
@@ -446,12 +539,13 @@ fn fetch_antigravity(home: &Path) -> ProviderLimits {
     if (maj, min, pat) < (1, 1, 11) {
         return err_limits("antigravity", "cli", "unavailable", "agy 版本过旧不支持查询额度");
     }
+    let null_log = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let out = if (maj, min, pat) >= (1, 5, 22) {
         run_cmd_timeout(&exe, &["usage", "--json"], Duration::from_secs(20))
     } else {
         run_cmd_timeout(
             &exe,
-            &["-p", "/usage", "--output-format", "json", "--log-file", "NUL"],
+            &["-p", "/usage", "--output-format", "json", "--log-file", null_log],
             Duration::from_secs(20),
         )
     };

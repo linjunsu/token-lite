@@ -10,9 +10,10 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -25,9 +26,42 @@ struct ClaudeState {
     last_used_at_ms: Option<i64>,
 }
 
+pub fn resolve_project_roots(home: &Path, env_config_dir: Option<&str>) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    if let Some(val) = env_config_dir {
+        for part in val.split([',', ';']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                raw.push(PathBuf::from(trimmed).join("projects"));
+            }
+        }
+    }
+    raw.push(home.join(".claude").join("projects"));
+    raw.push(home.join(".config").join("claude").join("projects"));
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in raw {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 pub fn scan(conn: &Connection, pricing: &PricingTable, home: &Path) -> Result<ClientScanStats> {
-    let root = home.join(".claude").join("projects");
-    scan_dir(conn, pricing, &root)
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let roots = resolve_project_roots(home, env_dir.as_deref());
+    let mut total = ClientScanStats::default();
+    for root in roots {
+        let cs = scan_dir(conn, pricing, &root)?;
+        total.files_total += cs.files_total;
+        total.files_scanned += cs.files_scanned;
+        total.files_skipped += cs.files_skipped;
+        total.calls_emitted += cs.calls_emitted;
+    }
+    Ok(total)
 }
 
 pub fn scan_dir(conn: &Connection, pricing: &PricingTable, root: &Path) -> Result<ClientScanStats> {

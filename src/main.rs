@@ -21,14 +21,71 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::dpi::LogicalSize;
+#[cfg(target_os = "macos")]
+use tao::dpi::LogicalPosition;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(target_os = "macos")]
+use tao::platform::macos::WindowBuilderExtMacOS;
+#[cfg(windows)]
 use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Icon, ResizeDirection, WindowBuilder};
+
+mod dock_common {
+    use crate::db;
+    use std::path::Path;
+
+    pub const DOCK_VERT_W: f64 = 54.0;
+    pub const DOCK_VERT_H: f64 = 206.0;
+    pub const DOCK_FLOAT_W: f64 = 54.0;
+    pub const DOCK_FLOAT_H: f64 = 190.0;
+    pub const DOCK_TOP_W: f64 = 224.0;
+    pub const DOCK_TOP_H: f64 = 42.0;
+
+    pub fn logical_size_for_side(side: &str) -> (f64, f64) {
+        match side {
+            "top" => (DOCK_TOP_W, DOCK_TOP_H),
+            "float" => (DOCK_FLOAT_W, DOCK_FLOAT_H),
+            _ => (DOCK_VERT_W, DOCK_VERT_H),
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub struct DragState {
+        pub active: bool,
+        pub grab_rx: f64,
+        pub grab_ry: f64,
+        pub last_mode: &'static str,
+    }
+
+    pub fn load_saved_side(db_path: &Path) -> &'static str {
+        match db::open_db(db_path)
+            .ok()
+            .and_then(|c| db::get_meta(&c, "dock_side"))
+            .as_deref()
+        {
+            Some("left") => "left",
+            Some("top") => "top",
+            _ => "right",
+        }
+    }
+
+    pub fn parse_ipc_coords(body: &str, prefix: &str) -> Option<Option<(i32, i32)>> {
+        if body == prefix {
+            return Some(None);
+        }
+        let rest = body.strip_prefix(prefix)?.strip_prefix(':')?;
+        let (xs, ys) = rest.split_once(',')?;
+        let x = xs.trim().parse::<i32>().ok()?;
+        let y = ys.trim().parse::<i32>().ok()?;
+        Some(Some((x, y)))
+    }
+}
 
 #[cfg(windows)]
 mod win_dock {
     use crate::db;
+    use crate::dock_common::{load_saved_side, logical_size_for_side, DragState};
     use std::path::Path;
     use tao::platform::windows::WindowExtWindows;
 
@@ -96,41 +153,6 @@ mod win_dock {
     const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-
-    pub const DOCK_VERT_W: f64 = 54.0;
-    pub const DOCK_VERT_H: f64 = 206.0;
-    pub const DOCK_FLOAT_W: f64 = 54.0;
-    pub const DOCK_FLOAT_H: f64 = 190.0;
-    pub const DOCK_TOP_W: f64 = 224.0;
-    pub const DOCK_TOP_H: f64 = 42.0;
-
-    pub fn logical_size_for_side(side: &str) -> (f64, f64) {
-        match side {
-            "top" => (DOCK_TOP_W, DOCK_TOP_H),
-            "float" => (DOCK_FLOAT_W, DOCK_FLOAT_H),
-            _ => (DOCK_VERT_W, DOCK_VERT_H),
-        }
-    }
-
-    #[derive(Clone, Copy, Default)]
-    pub struct DragState {
-        pub active: bool,
-        pub grab_rx: f64,
-        pub grab_ry: f64,
-        pub last_mode: &'static str,
-    }
-
-    pub fn load_saved_side(db_path: &Path) -> &'static str {
-        match db::open_db(db_path)
-            .ok()
-            .and_then(|c| db::get_meta(&c, "dock_side"))
-            .as_deref()
-        {
-            Some("left") => "left",
-            Some("top") => "top",
-            _ => "right",
-        }
-    }
 
     fn work_area_for_hwnd(hwnd: isize) -> Rect {
         unsafe {
@@ -433,9 +455,226 @@ mod win_dock {
         Some(mode)
     }
 }
+
+#[cfg(not(windows))]
+mod mac_dock {
+    use crate::db;
+    use crate::dock_common::{load_saved_side, logical_size_for_side, DragState};
+    use std::path::Path;
+    use tao::dpi::{LogicalSize, PhysicalPosition};
+
+    #[derive(Clone, Copy)]
+    struct WorkArea {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        scale: f64,
+    }
+
+    fn work_area_for_window(window: &tao::window::Window) -> WorkArea {
+        let scale = window.scale_factor();
+        let top_inset = if cfg!(target_os = "macos") {
+            (28.0 * scale).round() as i32
+        } else {
+            0
+        };
+        if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            let pos = mon.position();
+            let sz = mon.size();
+            return WorkArea {
+                left: pos.x,
+                top: pos.y + top_inset,
+                right: pos.x + sz.width as i32,
+                bottom: pos.y + sz.height as i32,
+                scale: mon.scale_factor(),
+            };
+        }
+        WorkArea {
+            left: 0,
+            top: top_inset,
+            right: (1440.0 * scale).round() as i32,
+            bottom: (900.0 * scale).round() as i32,
+            scale,
+        }
+    }
+
+    pub fn place_initial(window: &tao::window::Window, db_path: &Path) -> &'static str {
+        let work = work_area_for_window(window);
+        let side = load_saved_side(db_path);
+        let ratio = db::open_db(db_path)
+            .ok()
+            .and_then(|conn| {
+                db::get_meta(&conn, "dock_pos_ratio")
+                    .or_else(|| db::get_meta(&conn, "dock_y_ratio"))
+            })
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(if side == "top" { 0.5 } else { 0.42 })
+            .clamp(0.0, 1.0);
+        let (lw, lh) = logical_size_for_side(side);
+        let phys_w = (lw * work.scale).round() as i32;
+        let phys_h = (lh * work.scale).round() as i32;
+        let pad = (10.0 * work.scale).round() as i32;
+        let (x, y) = if side == "top" {
+            let min_x = work.left + pad;
+            let max_x = (work.right - phys_w - pad).max(min_x);
+            let tx = (min_x as f64 + ((max_x - min_x) as f64) * ratio)
+                .round()
+                .clamp(min_x as f64, max_x as f64) as i32;
+            (tx, work.top)
+        } else {
+            let tx = if side == "left" {
+                work.left
+            } else {
+                (work.right - phys_w).max(work.left)
+            };
+            let min_y = work.top + pad;
+            let max_y = (work.bottom - phys_h - pad).max(min_y);
+            let ty = (min_y as f64 + ((max_y - min_y) as f64) * ratio)
+                .round()
+                .clamp(min_y as f64, max_y as f64) as i32;
+            (tx, ty)
+        };
+        window.set_inner_size(LogicalSize::new(lw, lh));
+        window.set_outer_position(PhysicalPosition::new(x, y));
+        side
+    }
+
+    pub fn move_to(window: &tao::window::Window, x: i32, y: i32) {
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+
+    pub fn drag_begin(
+        window: &tao::window::Window,
+        current_side: &'static str,
+        screen_logical: Option<(i32, i32)>,
+    ) -> DragState {
+        let scale = window.scale_factor();
+        let (rx, ry) = if let (Some((sx, sy)), Ok(pos)) = (screen_logical, window.outer_position())
+        {
+            let sz = window.outer_size();
+            let px = (sx as f64 * scale).round() as i32;
+            let py = (sy as f64 * scale).round() as i32;
+            let w = (sz.width.max(1)) as f64;
+            let h = (sz.height.max(1)) as f64;
+            (
+                ((px - pos.x) as f64 / w).clamp(0.2, 0.8),
+                ((py - pos.y) as f64 / h).clamp(0.2, 0.8),
+            )
+        } else {
+            (0.5, 0.5)
+        };
+        DragState {
+            active: true,
+            grab_rx: rx,
+            grab_ry: ry,
+            last_mode: current_side,
+        }
+    }
+
+    pub fn drag_step(
+        window: &tao::window::Window,
+        drag: &mut DragState,
+        screen_logical: Option<(i32, i32)>,
+    ) -> Option<&'static str> {
+        let (sx, sy) = screen_logical?;
+        let work = work_area_for_window(window);
+        let px = (sx as f64 * work.scale).round() as i32;
+        let py = (sy as f64 * work.scale).round() as i32;
+        let side_zone = (150.0 * work.scale).round() as i32;
+        let top_zone = (130.0 * work.scale).round() as i32;
+
+        let d_left = (px - work.left).max(0);
+        let d_right = (work.right - px).max(0);
+        let d_top = (py - work.top).max(0);
+
+        let mode: &'static str = if d_top <= top_zone && d_top <= d_left && d_top <= d_right {
+            "top"
+        } else if d_left <= side_zone && d_left <= d_right {
+            "left"
+        } else if d_right <= side_zone {
+            "right"
+        } else {
+            "float"
+        };
+
+        let (lw, lh) = logical_size_for_side(mode);
+        let target_w = (lw * work.scale).round() as i32;
+        let target_h = (lh * work.scale).round() as i32;
+        let (rx, ry) = if (drag.last_mode == "top") != (mode == "top") {
+            (0.5, 0.5)
+        } else {
+            (drag.grab_rx, drag.grab_ry)
+        };
+        let raw_x = px - (target_w as f64 * rx).round() as i32;
+        let raw_y = py - (target_h as f64 * ry).round() as i32;
+        let tx = raw_x.clamp(work.left, (work.right - target_w).max(work.left));
+        let ty = raw_y.clamp(work.top, (work.bottom - target_h).max(work.top));
+        if drag.last_mode != mode {
+            window.set_inner_size(LogicalSize::new(lw, lh));
+        }
+        drag.last_mode = mode;
+        window.set_outer_position(PhysicalPosition::new(tx, ty));
+        Some(mode)
+    }
+
+    pub fn snap_to_nearest_edge(window: &tao::window::Window, db_path: &Path) -> &'static str {
+        let Ok(pos) = window.outer_position() else {
+            return "right";
+        };
+        let sz = window.outer_size();
+        let work = work_area_for_window(window);
+        let pad = (10.0 * work.scale).round() as i32;
+        let center_x = pos.x + (sz.width as i32) / 2;
+        let center_y = pos.y + (sz.height as i32) / 2;
+        let d_left = (center_x - work.left).max(0);
+        let d_right = (work.right - center_x).max(0);
+        let d_top = (center_y - work.top).max(0);
+
+        let side: &'static str = if d_top <= d_left && d_top <= d_right {
+            "top"
+        } else if d_left <= d_right {
+            "left"
+        } else {
+            "right"
+        };
+
+        let (lw, lh) = logical_size_for_side(side);
+        let target_w = (lw * work.scale).round() as i32;
+        let target_h = (lh * work.scale).round() as i32;
+        let (tx, ty, ratio) = if side == "top" {
+            let min_x = work.left + pad;
+            let max_x = (work.right - target_w - pad).max(min_x);
+            let tx = (center_x - target_w / 2).clamp(min_x, max_x);
+            let span = (max_x - min_x).max(1) as f64;
+            (tx, work.top, ((tx - min_x) as f64 / span).clamp(0.0, 1.0))
+        } else {
+            let tx = if side == "left" {
+                work.left
+            } else {
+                (work.right - target_w).max(work.left)
+            };
+            let min_y = work.top + pad;
+            let max_y = (work.bottom - target_h - pad).max(min_y);
+            let ty = (center_y - target_h / 2).clamp(min_y, max_y);
+            let span = (max_y - min_y).max(1) as f64;
+            (tx, ty, ((ty - min_y) as f64 / span).clamp(0.0, 1.0))
+        };
+
+        window.set_inner_size(LogicalSize::new(lw, lh));
+        window.set_outer_position(PhysicalPosition::new(tx, ty));
+        if let Ok(conn) = db::open_db(db_path) {
+            let _ = db::set_meta(&conn, "dock_side", side);
+            let _ = db::set_meta(&conn, "dock_pos_ratio", &format!("{ratio:.4}"));
+        }
+        side
+    }
+}
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use wry::{ScrollBarStyle, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
+#[cfg(windows)]
+use wry::{ScrollBarStyle, WebViewBuilderExtWindows};
+use wry::{WebContext, WebViewBuilder};
 
 const DEFAULT_PORT: u16 = 47821;
 const USD_TO_CNY: f64 = 7.2;
@@ -461,14 +700,15 @@ enum UserEvent {
     WinToggleMax,
     WinClose,
     ToggleDock,
-    DockDragBegin,
-    DockDragMove,
+    DockDragBegin(Option<(i32, i32)>),
+    DockDragMove(Option<(i32, i32)>),
     DockDragEnd,
     SnapDock,
     MoveDock(i32, i32),
     PreviewDock(i32, i32),
     UpdateTaskbarData,
     ApplyTaskbarConfig(taskbar::TaskbarConfig),
+    #[cfg(windows)]
     NotifyUiTaskbarSync,
     NotifyUiUpdate,
     SyncTaskbarPos,
@@ -533,9 +773,21 @@ fn parse_args() -> CliArgs {
 }
 
 fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        PathBuf::from(local).join("token-lite")
-    } else if let Some(home) = parsers::home_dir() {
+        return PathBuf::from(local).join("token-lite");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = parsers::home_dir() {
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("token-lite");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("token-lite");
+    }
+    if let Some(home) = parsers::home_dir() {
         home.join(".token-lite")
     } else {
         PathBuf::from(".token-lite")
@@ -787,6 +1039,13 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             let tb_enabled = st.taskbar_config.lock().unwrap().enabled;
             server::Response::json(&json!({
                 "version": updater::CURRENT_VERSION,
+                "platform": if cfg!(target_os = "macos") {
+                    "macos"
+                } else if cfg!(windows) {
+                    "windows"
+                } else {
+                    "linux"
+                },
                 "scanning": st.scanning.load(Ordering::SeqCst),
                 "limits_refreshing": st.limits_refreshing.load(Ordering::SeqCst),
                 "dock_visible": st.dock_visible.load(Ordering::SeqCst),
@@ -1282,43 +1541,55 @@ fn main() {
         None => (None, None),
     };
 
-    let main_window = WindowBuilder::new()
+    let mut main_wb = WindowBuilder::new()
         .with_title("Token Lite")
         .with_inner_size(LogicalSize::new(1320.0, 892.0))
         .with_min_inner_size(LogicalSize::new(980.0, 680.0))
-        .with_decorations(false)
-        .with_undecorated_shadow(true)
-        .with_window_icon(win_icon)
-        .build(&event_loop)
-        .expect("创建主窗口失败");
+        .with_window_icon(win_icon);
+    #[cfg(windows)]
+    {
+        main_wb = main_wb
+            .with_decorations(false)
+            .with_undecorated_shadow(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        main_wb = main_wb
+            .with_title_hidden(true)
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_traffic_light_inset(LogicalPosition::new(16.0, 18.0));
+    }
+    let main_window = main_wb.build(&event_loop).expect("创建主窗口失败");
     #[cfg(windows)]
     win_dock::apply_main_frame(&main_window);
 
     // Flush curved 3-edge dock tab (left/right vertical 54x206, top horizontal notch 224x42; zero blur/animations)
-    #[cfg(windows)]
-    let init_side = win_dock::load_saved_side(&state.db_path);
-    #[cfg(not(windows))]
-    let init_side = "right";
-    #[cfg(windows)]
-    let (dock_w, dock_h) = win_dock::logical_size_for_side(init_side);
-    #[cfg(not(windows))]
-    let (dock_w, dock_h) = (54.0f64, 206.0f64);
+    let init_side = dock_common::load_saved_side(&state.db_path);
+    let (dock_w, dock_h) = dock_common::logical_size_for_side(init_side);
     let scale = event_loop
         .primary_monitor()
         .map(|m| m.scale_factor())
         .unwrap_or(1.0);
-    let dock_window = WindowBuilder::new()
+    let mut dock_wb = WindowBuilder::new()
         .with_title("")
         .with_inner_size(LogicalSize::new(dock_w, dock_h))
         .with_min_inner_size(LogicalSize::new(36.0, 36.0))
         .with_decorations(false)
-        .with_undecorated_shadow(false)
         .with_transparent(true)
         .with_resizable(false)
-        .with_always_on_top(true)
-        .with_skip_taskbar(true)
-        .build(&event_loop)
-        .expect("创建边缘条窗口失败");
+        .with_always_on_top(true);
+    #[cfg(windows)]
+    {
+        dock_wb = dock_wb
+            .with_undecorated_shadow(false)
+            .with_skip_taskbar(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dock_wb = dock_wb.with_has_shadow(false);
+    }
+    let dock_window = dock_wb.build(&event_loop).expect("创建边缘条窗口失败");
     #[cfg(windows)]
     {
         win_dock::apply_transparent_frame(&dock_window);
@@ -1328,19 +1599,24 @@ fn main() {
             dock_window.set_visible(false);
         }
     }
-    let _ = init_side;
+    #[cfg(not(windows))]
+    {
+        let _ = scale;
+        let placed = mac_dock::place_initial(&dock_window, &state.db_path);
+        *state.dock_side.lock().unwrap() = placed;
+        if !init_dock_visible {
+            dock_window.set_visible(false);
+        }
+    }
 
     let mut web_ctx = WebContext::new(Some(data_dir.join("webview")));
     let base_url = format!("http://127.0.0.1:{}", args.port);
     // WebView2 requires identical environment options for controllers sharing one WebContext.
+    #[cfg(windows)]
     const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,OverscrollEffectOnNonRootScrollers";
     let p_main = proxy.clone();
-    let main_webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
-        .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
-        .with_default_context_menus(false)
-        .with_browser_accelerator_keys(false)
+    let mut main_wvb = WebViewBuilder::new_with_web_context(&mut web_ctx)
         .with_devtools(false)
-        .with_additional_browser_args(WEBVIEW_ARGS)
         .with_ipc_handler(move |req| match req.body().as_str() {
             "win_drag" => {
                 let _ = p_main.send_event(UserEvent::WinDrag);
@@ -1359,37 +1635,48 @@ fn main() {
             }
             _ => {}
         })
-        .with_url(format!("{base_url}/"))
-        .build(&main_window)
-        .expect("创建主网页视图失败");
+        .with_url(format!("{base_url}/"));
+    #[cfg(windows)]
+    {
+        main_wvb = main_wvb
+            .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
+            .with_default_context_menus(false)
+            .with_browser_accelerator_keys(false)
+            .with_additional_browser_args(WEBVIEW_ARGS);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        main_wvb = main_wvb.with_initialization_script(
+            "(function(){var f=function(){if(document.documentElement)document.documentElement.classList.add('platform-macos');};if(document.documentElement)f();else document.addEventListener('DOMContentLoaded',f);})();",
+        );
+    }
+    let main_webview = main_wvb.build(&main_window).expect("创建主网页视图失败");
 
     let mut dock_ctx = WebContext::new(Some(data_dir.join("webview_dock")));
     let p_ipc = proxy.clone();
-    let dock_webview = match WebViewBuilder::new_with_web_context(&mut dock_ctx)
+    let dock_wvb = WebViewBuilder::new_with_web_context(&mut dock_ctx)
         .with_transparent(true)
+        .with_devtools(false)
+        .with_ipc_handler(move |req| {
+            let body = req.body().as_str();
+            if let Some(coords) = dock_common::parse_ipc_coords(body, "drag_begin") {
+                let _ = p_ipc.send_event(UserEvent::DockDragBegin(coords));
+            } else if let Some(coords) = dock_common::parse_ipc_coords(body, "drag_move") {
+                let _ = p_ipc.send_event(UserEvent::DockDragMove(coords));
+            } else if body == "drag_end" {
+                let _ = p_ipc.send_event(UserEvent::DockDragEnd);
+            } else if body == "show" {
+                let _ = p_ipc.send_event(UserEvent::Show);
+            }
+        })
+        .with_url(format!("{base_url}/dock"));
+    #[cfg(windows)]
+    let dock_wvb = dock_wvb
         .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
-        .with_devtools(false)
-        .with_additional_browser_args(WEBVIEW_ARGS)
-        .with_ipc_handler(move |req| match req.body().as_str() {
-            "drag_begin" => {
-                let _ = p_ipc.send_event(UserEvent::DockDragBegin);
-            }
-            "drag_move" => {
-                let _ = p_ipc.send_event(UserEvent::DockDragMove);
-            }
-            "drag_end" => {
-                let _ = p_ipc.send_event(UserEvent::DockDragEnd);
-            }
-            "show" => {
-                let _ = p_ipc.send_event(UserEvent::Show);
-            }
-            _ => {}
-        })
-        .with_url(format!("{base_url}/dock"))
-        .build(&dock_window)
-    {
+        .with_additional_browser_args(WEBVIEW_ARGS);
+    let dock_webview = match dock_wvb.build(&dock_window) {
         Ok(wv) => Some(wv),
         Err(err) => {
             let _ = std::fs::write(data_dir.join("dock_err.log"), format!("{err:?}\n"));
@@ -1420,7 +1707,7 @@ fn main() {
         taskbar::TaskbarWidget::create(
             &state.db_path,
             USD_TO_CNY,
-            init_tb_cfg,
+            init_tb_cfg.clone(),
             init_metrics,
             taskbar::TaskbarCallbacks {
                 on_show: Arc::new(move || {
@@ -1441,22 +1728,37 @@ fn main() {
         )
     };
 
-    // System tray
+    // System tray (and native macOS Menu Bar live status text via tray.set_title)
     let tray_menu = Menu::new();
     let _ = tray_menu.append(&MenuItem::with_id("show", "打开主窗口", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("dock", "显示/隐藏边缘条", true, None));
-    let _ = tray_menu.append(&MenuItem::with_id("taskbar", "显示/隐藏任务栏小条", true, None));
+    let bar_toggle_label = if cfg!(target_os = "macos") {
+        "显示/隐藏菜单栏文字"
+    } else {
+        "显示/隐藏任务栏小条"
+    };
+    let _ = tray_menu.append(&MenuItem::with_id("taskbar", bar_toggle_label, true, None));
     let _ = tray_menu.append(&MenuItem::with_id("refresh", "立即刷新", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("check_update", "检查更新", true, None));
     let _ = tray_menu.append(&MenuItem::with_id("quit", "退出", true, None));
     let init_tip = state.format_tooltip();
+    let init_menubar_title: Option<String> = if cfg!(target_os = "macos") {
+        state.open_conn().ok().map(|conn| {
+            let summary = db::query_tray_summary(&conn);
+            taskbar::format_menubar_title(&init_tb_cfg, &summary, USD_TO_CNY)
+        })
+    } else {
+        None
+    };
     let tray = tray_icon.and_then(|ic| {
-        TrayIconBuilder::new()
+        let mut tb = TrayIconBuilder::new()
             .with_menu(Box::new(tray_menu))
             .with_tooltip(&init_tip)
-            .with_icon(ic)
-            .build()
-            .ok()
+            .with_icon(ic);
+        if let Some(ref title) = init_menubar_title {
+            tb = tb.with_title(title);
+        }
+        tb.build().ok()
     });
 
     let p1 = proxy.clone();
@@ -1470,11 +1772,21 @@ fn main() {
 
     let ev_state = state.clone();
     let mut last_maximized = main_window.is_maximized();
-    #[cfg(windows)]
-    let mut drag_state = win_dock::DragState::default();
+    let mut drag_state = dock_common::DragState::default();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep = (&main_webview, &dock_webview, &web_ctx, &dock_ctx);
+        let sync_menubar = || {
+            #[cfg(target_os = "macos")]
+            if let Some(ref t) = tray {
+                if let Ok(conn) = ev_state.open_conn() {
+                    let cfg = ev_state.taskbar_config.lock().unwrap().clone();
+                    let summary = db::query_tray_summary(&conn);
+                    let title = taskbar::format_menubar_title(&cfg, &summary, USD_TO_CNY);
+                    t.set_title(Some(title));
+                }
+            }
+        };
         let sync_max_ui = |is_max: bool| {
             let _ = main_webview.evaluate_script(&format!(
                 "document.documentElement.classList.toggle('is-maximized',{});",
@@ -1541,18 +1853,29 @@ fn main() {
                 main_window.set_visible(false);
             }
             Event::UserEvent(UserEvent::ToggleDock) => toggle_dock(),
-            Event::UserEvent(UserEvent::DockDragBegin) => {
+            Event::UserEvent(UserEvent::DockDragBegin(coords)) => {
+                let cur = *ev_state.dock_side.lock().unwrap();
                 #[cfg(windows)]
                 {
-                    let cur = *ev_state.dock_side.lock().unwrap();
+                    let _ = coords;
                     drag_state = win_dock::drag_begin(&dock_window, cur);
                 }
+                #[cfg(not(windows))]
+                {
+                    drag_state = mac_dock::drag_begin(&dock_window, cur, coords);
+                }
             }
-            Event::UserEvent(UserEvent::DockDragMove) => {
-                #[cfg(windows)]
+            Event::UserEvent(UserEvent::DockDragMove(coords)) => {
                 if drag_state.active {
                     let prev_mode = drag_state.last_mode;
-                    match win_dock::drag_step(&dock_window, &mut drag_state, None) {
+                    #[cfg(windows)]
+                    let step = {
+                        let _ = coords;
+                        win_dock::drag_step(&dock_window, &mut drag_state, None)
+                    };
+                    #[cfg(not(windows))]
+                    let step = mac_dock::drag_step(&dock_window, &mut drag_state, coords);
+                    match step {
                         Some(mode) => {
                             if mode != prev_mode {
                                 *ev_state.dock_side.lock().unwrap() = mode;
@@ -1564,7 +1887,10 @@ fn main() {
                             }
                         }
                         None => {
+                            #[cfg(windows)]
                             let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                            #[cfg(not(windows))]
+                            let side = mac_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
                             *ev_state.dock_side.lock().unwrap() = side;
                             if let Some(ref wv) = dock_webview {
                                 let _ = wv.evaluate_script(&format!(
@@ -1576,48 +1902,51 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::DockDragEnd) => {
+                drag_state.active = false;
                 #[cfg(windows)]
-                {
-                    drag_state.active = false;
-                    let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
-                    *ev_state.dock_side.lock().unwrap() = side;
-                    if let Some(ref wv) = dock_webview {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.__setDockSide&&window.__setDockSide('{side}');"
-                        ));
-                    }
+                let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                #[cfg(not(windows))]
+                let side = mac_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                *ev_state.dock_side.lock().unwrap() = side;
+                if let Some(ref wv) = dock_webview {
+                    let _ = wv.evaluate_script(&format!(
+                        "window.__setDockSide&&window.__setDockSide('{side}');"
+                    ));
                 }
             }
             Event::UserEvent(UserEvent::SnapDock) => {
+                drag_state.active = false;
                 #[cfg(windows)]
-                {
-                    drag_state.active = false;
-                    let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
-                    *ev_state.dock_side.lock().unwrap() = side;
-                    if let Some(ref wv) = dock_webview {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.__setDockSide&&window.__setDockSide('{side}');"
-                        ));
-                    }
+                let side = win_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                #[cfg(not(windows))]
+                let side = mac_dock::snap_to_nearest_edge(&dock_window, &ev_state.db_path);
+                *ev_state.dock_side.lock().unwrap() = side;
+                if let Some(ref wv) = dock_webview {
+                    let _ = wv.evaluate_script(&format!(
+                        "window.__setDockSide&&window.__setDockSide('{side}');"
+                    ));
                 }
             }
             Event::UserEvent(UserEvent::MoveDock(x, y)) => {
                 #[cfg(windows)]
                 win_dock::move_to(&dock_window, x, y);
+                #[cfg(not(windows))]
+                mac_dock::move_to(&dock_window, x, y);
             }
             Event::UserEvent(UserEvent::PreviewDock(x, y)) => {
+                drag_state.active = true;
+                drag_state.grab_rx = 0.5;
+                drag_state.grab_ry = 0.5;
                 #[cfg(windows)]
-                {
-                    drag_state.active = true;
-                    drag_state.grab_rx = 0.5;
-                    drag_state.grab_ry = 0.5;
-                    if let Some(mode) = win_dock::drag_step(&dock_window, &mut drag_state, Some((x, y))) {
-                        *ev_state.dock_side.lock().unwrap() = mode;
-                        if let Some(ref wv) = dock_webview {
-                            let _ = wv.evaluate_script(&format!(
-                                "window.__setDockSide&&window.__setDockSide('{mode}');"
-                            ));
-                        }
+                let step = win_dock::drag_step(&dock_window, &mut drag_state, Some((x, y)));
+                #[cfg(not(windows))]
+                let step = mac_dock::drag_step(&dock_window, &mut drag_state, Some((x, y)));
+                if let Some(mode) = step {
+                    *ev_state.dock_side.lock().unwrap() = mode;
+                    if let Some(ref wv) = dock_webview {
+                        let _ = wv.evaluate_script(&format!(
+                            "window.__setDockSide&&window.__setDockSide('{mode}');"
+                        ));
                     }
                 }
             }
@@ -1631,6 +1960,7 @@ fn main() {
                         tb.update_data(m);
                     }
                 }
+                sync_menubar();
                 if let Some(ref wv) = dock_webview {
                     let _ = wv.evaluate_script("window.__pullDock&&window.__pullDock();");
                 }
@@ -1647,10 +1977,12 @@ fn main() {
                     }
                 }
                 let _ = qw;
+                sync_menubar();
                 if let Some(ref wv) = dock_webview {
                     let _ = wv.evaluate_script("window.__pullDock&&window.__pullDock();");
                 }
             }
+            #[cfg(windows)]
             Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {
                 let _ = main_webview.evaluate_script(
                     "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
@@ -1678,6 +2010,7 @@ fn main() {
                 if let Some(ref mut tb) = taskbar_widget {
                     tb.apply_config(cfg);
                 }
+                sync_menubar();
             }
             Event::UserEvent(UserEvent::UpdateTray(tip)) => {
                 if let Some(ref t) = tray {
@@ -1699,6 +2032,10 @@ fn main() {
                     if let Some(ref mut tb) = taskbar_widget {
                         tb.apply_config(cfg);
                     }
+                    sync_menubar();
+                    let _ = main_webview.evaluate_script(
+                        "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
+                    );
                 }
                 "refresh" => {
                     ev_state.trigger_scan();

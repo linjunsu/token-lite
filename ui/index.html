@@ -251,7 +251,7 @@
             <div class="panel-head">
               <div>
                 <h2>实时效果预览</h2>
-                <span class="head-meta">改动会立即同步到桌面底部任务栏，支持在任务栏上直接按住左右拖动，右键可快速切样式或隐藏</span>
+                <span class="head-meta" id="tbPreviewDesc">改动会立即同步到桌面底部任务栏，支持在任务栏上直接按住左右拖动，右键可快速切样式或隐藏</span>
               </div>
               <div class="tb-top-toggles">
                 <button type="button" class="chip active" id="tbEnabledBtn">任务栏小条：开</button>
@@ -260,6 +260,7 @@
             </div>
             <div class="tb-preview-stage" aria-label="任务栏预览">
               <div class="tb-mock-icons" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              <div class="tb-mac-left" aria-hidden="true"><span>Token Lite</span><span>文件</span><span>视图</span></div>
               <div class="tb-preview-widget" id="tbPreviewWidget"></div>
               <div class="tb-mock-tray" aria-hidden="true"><span>15:15</span></div>
             </div>
@@ -269,7 +270,7 @@
             <div class="panel-head">
               <div>
                 <h2>展示内容</h2>
-                <span class="head-meta">按勾选顺序显示，去掉不用的项会自动收窄任务栏宽度</span>
+                <span class="head-meta" id="tbItemsDesc">按勾选顺序显示，去掉不用的项会自动收窄任务栏宽度</span>
               </div>
             </div>
             <div class="tb-item-grid" id="tbItemChecks">
@@ -282,10 +283,10 @@
             </div>
           </section>
 
-          <div class="split-row">
+          <div class="split-row tb-split-row">
             <section class="panel">
               <div class="panel-head">
-                <h2>版式与位置</h2>
+                <h2 id="tbLayoutHeading">版式与位置</h2>
               </div>
               <div class="tb-form-row">
                 <span class="tb-label">额度口径</span>
@@ -295,14 +296,14 @@
                   <button type="button" class="seg-btn" data-qwin="min">最紧窗口</button>
                 </div>
               </div>
-              <div class="tb-form-row">
+              <div class="tb-form-row win-only">
                 <span class="tb-label">显示版式</span>
                 <div class="seg-group" id="tbStyleTabs">
                   <button type="button" class="seg-btn" data-style="rings">品牌圆环</button>
                   <button type="button" class="seg-btn" data-style="compact">双行紧凑</button>
                 </div>
               </div>
-              <div class="tb-form-row">
+              <div class="tb-form-row win-only">
                 <span class="tb-label">停靠区域</span>
                 <div class="seg-group" id="tbAnchorTabs">
                   <button type="button" class="seg-btn" data-anchor="right">托盘左侧</button>
@@ -310,7 +311,7 @@
                   <button type="button" class="seg-btn" data-anchor="custom">自由拖动</button>
                 </div>
               </div>
-              <div class="tb-form-row">
+              <div class="tb-form-row win-only">
                 <span class="tb-label">水平微调</span>
                 <div class="tb-range-wrap">
                   <input type="range" id="tbOffsetRange" min="-500" max="500" step="5" value="0" aria-label="水平偏移像素" />
@@ -320,7 +321,7 @@
               </div>
             </section>
 
-            <section class="panel">
+            <section class="panel win-only">
               <div class="panel-head">
                 <h2>配色与字号</h2>
               </div>

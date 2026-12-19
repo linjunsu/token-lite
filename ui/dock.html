@@ -215,7 +215,7 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
   inner.onpointerdown = e => {
     if (!e.isPrimary || e.button !== 0) return;
     inner.setPointerCapture(e.pointerId);
-    press = { id: e.pointerId, sx: e.screenX, sy: e.screenY, dragging: false };
+    press = { id: e.pointerId, sx: e.screenX, sy: e.screenY, lx: e.screenX, ly: e.screenY, dragging: false };
   };
 
   inner.onpointermove = e => {
@@ -224,16 +224,18 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
       finishDrag();
       return;
     }
+    press.lx = e.screenX;
+    press.ly = e.screenY;
     if (!press.dragging) {
       if (Math.hypot(e.screenX - press.sx, e.screenY - press.sy) <= 4) return;
       press.dragging = true;
-      sendIpc('drag_begin');
+      sendIpc('drag_begin:' + Math.round(e.screenX) + ',' + Math.round(e.screenY));
     }
     if (!rafPending) {
       rafPending = true;
       requestAnimationFrame(() => {
         rafPending = false;
-        if (press && press.dragging) sendIpc('drag_move');
+        if (press && press.dragging) sendIpc('drag_move:' + Math.round(press.lx) + ',' + Math.round(press.ly));
       });
     }
   };

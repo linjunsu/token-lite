@@ -207,6 +207,78 @@ pub fn pick_provider_quota(p: &crate::db::ProviderLimits, mode: &str) -> Option<
     preferred.or_else(|| min_finite(p.windows.iter().map(|w| w.remaining_pct)))
 }
 
+fn fmt_menubar_tokens(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.0}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats a compact, glanceable native macOS top Menu Bar status string honoring `TaskbarConfig`.
+/// Returns an empty string when `cfg.enabled` is false (icon-only menu bar item).
+pub fn format_menubar_title(
+    cfg: &TaskbarConfig,
+    tray: &crate::db::TraySummary,
+    usd_to_cny: f64,
+) -> String {
+    if !cfg.enabled {
+        return String::new();
+    }
+    let find_pct = |prov: &str| -> Option<f64> {
+        tray.limits
+            .iter()
+            .find(|p| p.provider == prov)
+            .and_then(|p| pick_provider_quota(p, &cfg.quota_window))
+    };
+    let mut parts = Vec::new();
+    if cfg.show_claude {
+        let v = find_pct("claude")
+            .map(|p| format!("{:.0}%", p.round()))
+            .unwrap_or_else(|| "—".to_string());
+        parts.push(format!("Claude {v}"));
+    }
+    if cfg.show_codex {
+        let v = find_pct("codex")
+            .map(|p| format!("{:.0}%", p.round()))
+            .unwrap_or_else(|| "—".to_string());
+        parts.push(format!("Codex {v}"));
+    }
+    if cfg.show_antigravity {
+        let v = find_pct("antigravity")
+            .map(|p| format!("{:.0}%", p.round()))
+            .unwrap_or_else(|| "—".to_string());
+        parts.push(format!("Agy {v}"));
+    }
+    if cfg.show_today_cost {
+        let cny = tray.today_cost_usd * usd_to_cny;
+        if cny >= 100.0 {
+            parts.push(format!("¥{cny:.0}"));
+        } else {
+            parts.push(format!("¥{cny:.1}"));
+        }
+    }
+    if cfg.show_today_tokens {
+        parts.push(fmt_menubar_tokens(tray.today_tokens));
+    }
+    if cfg.show_speed {
+        let v = tray
+            .today_pure_tok_s
+            .map(|s| format!("{:.0}t/s", s.round()))
+            .unwrap_or_else(|| "—".to_string());
+        parts.push(v);
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" · "))
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::TaskbarConfig;
@@ -2064,5 +2136,73 @@ mod tests {
             }],
         };
         assert_eq!(pick_provider_quota(&codex_weekly_only, "five_hour"), Some(6.0));
+    }
+
+    #[test]
+    fn format_menubar_title_honors_enabled_items_and_quota_window() {
+        let tray = crate::db::TraySummary {
+            today_cost_usd: 25.0,
+            today_tokens: 12_500_000,
+            today_pure_tok_s: Some(218.4),
+            quota_window: "weekly".to_string(),
+            limits: vec![
+                ProviderLimits {
+                    provider: "codex".into(),
+                    source: "oauth".into(),
+                    status: "ok".into(),
+                    message: None,
+                    updated_at_ms: 0,
+                    windows: vec![LimitWindow {
+                        label: "7 天窗口".into(),
+                        remaining_pct: 64.0,
+                        used_pct: 36.0,
+                        reset_at_ms: None,
+                    }],
+                },
+                ProviderLimits {
+                    provider: "antigravity".into(),
+                    source: "cli".into(),
+                    status: "ok".into(),
+                    message: None,
+                    updated_at_ms: 0,
+                    windows: vec![
+                        LimitWindow {
+                            label: "Gemini Models · 7 天".into(),
+                            remaining_pct: 70.0,
+                            used_pct: 30.0,
+                            reset_at_ms: None,
+                        },
+                        LimitWindow {
+                            label: "Gemini Models · 5 小时".into(),
+                            remaining_pct: 55.0,
+                            used_pct: 45.0,
+                            reset_at_ms: None,
+                        },
+                    ],
+                },
+            ],
+        };
+        let mut cfg = TaskbarConfig {
+            enabled: true,
+            show_claude: false,
+            show_codex: true,
+            show_antigravity: true,
+            show_today_cost: true,
+            show_today_tokens: false,
+            show_speed: false,
+            quota_window: "weekly".into(),
+            ..TaskbarConfig::default()
+        };
+        assert_eq!(
+            super::format_menubar_title(&cfg, &tray, 7.2),
+            " Codex 64% · Agy 70% · ¥180"
+        );
+        cfg.quota_window = "five_hour".into();
+        assert_eq!(
+            super::format_menubar_title(&cfg, &tray, 7.2),
+            " Codex 64% · Agy 55% · ¥180"
+        );
+        cfg.enabled = false;
+        assert_eq!(super::format_menubar_title(&cfg, &tray, 7.2), "");
     }
 }

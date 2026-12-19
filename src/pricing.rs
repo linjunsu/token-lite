@@ -30,19 +30,35 @@ pub struct PricingTable {
 }
 
 fn cache_files() -> Vec<PathBuf> {
-    let Ok(appdata) = std::env::var("APPDATA") else {
-        return Vec::new();
-    };
-    let dir = PathBuf::from(appdata).join("tokscale").join("cache");
-    [
+    let mut dirs = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            dirs.push(PathBuf::from(appdata).join("tokscale").join("cache"));
+        }
+    }
+    if let Some(home) = crate::parsers::home_dir() {
+        dirs.push(home.join(".config").join("tokscale").join("cache"));
+        dirs.push(home.join("Library").join("Caches").join("tokscale"));
+        dirs.push(home.join(".cache").join("tokscale"));
+    }
+    let names = [
         "pricing-litellm.json",
         "pricing-models-dev.json",
         "pricing-openrouter.json",
-    ]
-    .into_iter()
-    .map(|name| dir.join(name))
-    .filter(|p| p.exists())
-    .collect()
+    ];
+    let mut out = Vec::new();
+    for dir in dirs {
+        for name in names {
+            let p = dir.join(name);
+            if p.exists() {
+                out.push(p);
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 fn files_fingerprint(paths: &[PathBuf]) -> String {
