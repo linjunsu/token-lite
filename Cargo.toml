@@ -2,7 +2,9 @@
 name = "token-lite"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight local-first AI token usage & quota monitor"
+description = "Lightweight local-first AI token usage & quota desktop monitor for Windows"
+license = "MIT"
+repository = "https://github.com/linjunsu/token-lite"
 
 [[bin]]
 name = "token-lite"
