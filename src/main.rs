@@ -24,7 +24,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::windows::WindowBuilderExtWindows;
-use tao::window::{Icon, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, WindowBuilder};
 
 #[cfg(windows)]
 mod win_dock {
@@ -94,6 +94,7 @@ mod win_dock {
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
     pub const DOCK_VERT_W: f64 = 54.0;
@@ -149,6 +150,34 @@ mod win_dock {
             top: 0,
             right: 1920,
             bottom: 1040,
+        }
+    }
+
+    pub fn apply_main_frame(window: &tao::window::Window) {
+        let hwnd = window.hwnd();
+        let light_val: u32 = 0;
+        let round: u32 = DWMWCP_ROUND;
+        // Subtle warm border matching --line (#d6d5d1 in COLORREF 0x00BBGGRR)
+        let border_color: u32 = 0x00D1_D5D6;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&light_val as *const u32).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&round as *const u32).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                4,
+            );
         }
     }
 
@@ -426,6 +455,11 @@ fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
 #[derive(Debug)]
 enum UserEvent {
     Show,
+    WinDrag,
+    WinResizeNorth,
+    WinMinimize,
+    WinToggleMax,
+    WinClose,
     ToggleDock,
     DockDragBegin,
     DockDragMove,
@@ -1249,12 +1283,16 @@ fn main() {
     };
 
     let main_window = WindowBuilder::new()
-        .with_title("Token Lite · 极简监控")
-        .with_inner_size(LogicalSize::new(1320.0, 860.0))
-        .with_min_inner_size(LogicalSize::new(980.0, 660.0))
+        .with_title("Token Lite")
+        .with_inner_size(LogicalSize::new(1320.0, 892.0))
+        .with_min_inner_size(LogicalSize::new(980.0, 680.0))
+        .with_decorations(false)
+        .with_undecorated_shadow(true)
         .with_window_icon(win_icon)
         .build(&event_loop)
         .expect("创建主窗口失败");
+    #[cfg(windows)]
+    win_dock::apply_main_frame(&main_window);
 
     // Flush curved 3-edge dock tab (left/right vertical 54x206, top horizontal notch 224x42; zero blur/animations)
     #[cfg(windows)]
@@ -1296,12 +1334,31 @@ fn main() {
     let base_url = format!("http://127.0.0.1:{}", args.port);
     // WebView2 requires identical environment options for controllers sharing one WebContext.
     const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,OverscrollEffectOnNonRootScrollers";
+    let p_main = proxy.clone();
     let main_webview = WebViewBuilder::new_with_web_context(&mut web_ctx)
         .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_devtools(false)
         .with_additional_browser_args(WEBVIEW_ARGS)
+        .with_ipc_handler(move |req| match req.body().as_str() {
+            "win_drag" => {
+                let _ = p_main.send_event(UserEvent::WinDrag);
+            }
+            "win_resize_n" => {
+                let _ = p_main.send_event(UserEvent::WinResizeNorth);
+            }
+            "win_min" => {
+                let _ = p_main.send_event(UserEvent::WinMinimize);
+            }
+            "win_max" => {
+                let _ = p_main.send_event(UserEvent::WinToggleMax);
+            }
+            "win_close" => {
+                let _ = p_main.send_event(UserEvent::WinClose);
+            }
+            _ => {}
+        })
         .with_url(format!("{base_url}/"))
         .build(&main_window)
         .expect("创建主网页视图失败");
@@ -1412,15 +1469,23 @@ fn main() {
     }));
 
     let ev_state = state.clone();
+    let mut last_maximized = main_window.is_maximized();
     #[cfg(windows)]
     let mut drag_state = win_dock::DragState::default();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep = (&main_webview, &dock_webview, &web_ctx, &dock_ctx);
+        let sync_max_ui = |is_max: bool| {
+            let _ = main_webview.evaluate_script(&format!(
+                "document.documentElement.classList.toggle('is-maximized',{});",
+                if is_max { "true" } else { "false" }
+            ));
+        };
         let show_main = || {
             main_window.set_visible(true);
             main_window.set_minimized(false);
             main_window.set_focus();
+            sync_max_ui(main_window.is_maximized());
         };
         let toggle_dock = || {
             let next = !ev_state.dock_visible.load(Ordering::SeqCst);
@@ -1431,6 +1496,17 @@ fn main() {
             }
         };
         match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } if window_id == main_window.id() => {
+                let max_now = main_window.is_maximized();
+                if max_now != last_maximized {
+                    last_maximized = max_now;
+                    sync_max_ui(max_now);
+                }
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
@@ -1444,6 +1520,26 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Show) => show_main(),
+            Event::UserEvent(UserEvent::WinDrag) => {
+                let _ = main_window.drag_window();
+            }
+            Event::UserEvent(UserEvent::WinResizeNorth) => {
+                if !main_window.is_maximized() {
+                    let _ = main_window.drag_resize_window(ResizeDirection::North);
+                }
+            }
+            Event::UserEvent(UserEvent::WinMinimize) => {
+                main_window.set_minimized(true);
+            }
+            Event::UserEvent(UserEvent::WinToggleMax) => {
+                let next = !main_window.is_maximized();
+                main_window.set_maximized(next);
+                last_maximized = next;
+                sync_max_ui(next);
+            }
+            Event::UserEvent(UserEvent::WinClose) => {
+                main_window.set_visible(false);
+            }
             Event::UserEvent(UserEvent::ToggleDock) => toggle_dock(),
             Event::UserEvent(UserEvent::DockDragBegin) => {
                 #[cfg(windows)]

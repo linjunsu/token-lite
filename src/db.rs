@@ -5,8 +5,10 @@ use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct CallRecord {
@@ -258,15 +260,12 @@ pub struct TraySummary {
     pub quota_window: String,
 }
 
-pub fn open_db(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let conn = Connection::open(path)?;
+static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
          CREATE TABLE IF NOT EXISTS meta (
            key TEXT PRIMARY KEY,
            value TEXT NOT NULL
@@ -345,12 +344,10 @@ pub fn open_db(path: &Path) -> Result<Connection> {
          CREATE INDEX IF NOT EXISTS idx_rollup_day ON rollup(day);
          CREATE INDEX IF NOT EXISTS idx_rollup_client_day ON rollup(client, day);
          CREATE INDEX IF NOT EXISTS idx_rollup_session ON rollup(client, session_id);
-         DROP TRIGGER IF EXISTS trg_calls_ai;
-         DROP TRIGGER IF EXISTS trg_calls_au;
-         CREATE TRIGGER trg_calls_ai AFTER INSERT ON calls BEGIN
+         CREATE TRIGGER IF NOT EXISTS trg_calls_ai AFTER INSERT ON calls BEGIN
            INSERT INTO dirty_days(day) VALUES (NEW.day) ON CONFLICT(day) DO NOTHING;
          END;
-         CREATE TRIGGER trg_calls_au AFTER UPDATE ON calls BEGIN
+         CREATE TRIGGER IF NOT EXISTS trg_calls_au AFTER UPDATE ON calls BEGIN
            INSERT INTO dirty_days(day) VALUES (NEW.day) ON CONFLICT(day) DO NOTHING;
            INSERT INTO dirty_days(day) VALUES (OLD.day) ON CONFLICT(day) DO NOTHING;
          END;",
@@ -367,6 +364,33 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(client, parent_session_id)",
         [],
     );
+    Ok(())
+}
+
+pub fn open_db(path: &Path) -> Result<Connection> {
+    let is_memory = path == Path::new(":memory:");
+    if !is_memory {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let conn = Connection::open(path)?;
+    // Always set busy_timeout FIRST before any PRAGMA or query so concurrent opens never fail with 0ms SQLITE_BUSY.
+    conn.busy_timeout(Duration::from_millis(10_000))?;
+    if is_memory {
+        ensure_schema(&conn)?;
+        return Ok(conn);
+    }
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let registry = INITIALIZED_DBS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = registry.lock().unwrap();
+    if !guard.contains(&key) {
+        ensure_schema(&conn)?;
+        guard.insert(key);
+    } else {
+        drop(guard);
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    }
     Ok(conn)
 }
 
@@ -1451,5 +1475,59 @@ mod tests {
         let kids = query_session_children(&conn, "antigravity", "s_high", "all").unwrap();
         assert_eq!(kids.len(), 1);
         assert!((kids[0].cache_hit_pct.unwrap() - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn concurrent_open_db_reads_do_not_hit_sqlite_busy_during_active_write_tx() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "token_lite_wal_concurrency_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+
+        // Bootstrap schema once.
+        let mut writer = open_db(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let writer_handle = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop_w.load(Ordering::Relaxed) {
+                let tx = writer.transaction().unwrap();
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('tick', ?1)",
+                    params![n.to_string()],
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(8));
+                tx.commit().unwrap();
+                n += 1;
+            }
+        });
+
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let p = path.clone();
+            readers.push(std::thread::spawn(move || {
+                for _ in 0..30 {
+                    let conn = open_db(&p).expect("open_db must not fail with SQLITE_BUSY");
+                    let _ = query_overview(&conn, "today").expect("query_overview must succeed");
+                }
+            }));
+        }
+        for h in readers {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer_handle.join().unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

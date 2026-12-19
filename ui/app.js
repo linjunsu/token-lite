@@ -160,7 +160,11 @@
   }
 
   async function apiGet(url) {
-    const r = await fetch(url, { cache: 'no-store' });
+    let r = await fetch(url, { cache: 'no-store' });
+    if (r.status >= 500) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      r = await fetch(url, { cache: 'no-store' });
+    }
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }
@@ -259,15 +263,27 @@
     ].join('');
   }
 
+  function compactWinLabelHtml(label) {
+    const raw = String(label || '');
+    const sep = raw.lastIndexOf(' · ');
+    if (sep === -1) return `<span class="win-name">${esc(raw)}</span>`;
+    const head = raw.slice(0, sep).replace(/\s+models\b/gi, '').replace(/\s+and\s+/gi, '/').trim();
+    const period = raw.slice(sep);
+    return `<span class="win-name">${esc(head)}</span><span class="win-period">${esc(period)}</span>`;
+  }
+
   function renderQuotaStrip(items) {
     const order = ['claude', 'codex', 'antigravity'];
-    const byKey = new Map(items.map(x => [x.provider, x]));
+    const byKey = new Map(items.map(p => [p.provider, p]));
     el('quotaStrip').innerHTML = order.map(key => {
       const p = byKey.get(key);
       const info = clientInfo(key);
       const head = `<div class="provider-id">${toolBadge(key, false)}<span>${esc(info.label)}</span></div>`;
       if (!p) {
-        return `<div class="quota-card"><div class="quota-top">${head}<span class="src-badge muted">等待中</span></div><p class="quota-msg">正在拉取…</p></div>`;
+        return `<div class="quota-card">
+          <div class="quota-top">${head}<span class="src-badge muted">等待中</span></div>
+          <p class="quota-msg">正在拉取…</p>
+        </div>`;
       }
       const badgeCls = p.status === 'unavailable'
         ? 'src-badge muted'
@@ -275,19 +291,24 @@
       const badgeTxt = p.status === 'unavailable'
         ? '未登录'
         : (p.status !== 'ok' ? '异常' : (SOURCE_LABEL[p.source] || p.source));
+      const top = `<div class="quota-top">${head}<span class="${badgeCls}">${esc(badgeTxt)}</span></div>`;
       if (p.status !== 'ok' || !p.windows || !p.windows.length) {
-        return `<div class="quota-card"><div class="quota-top">${head}<span class="${badgeCls}">${esc(badgeTxt)}</span></div><p class="quota-msg">${esc(p.message || '暂无可用额度')}</p></div>`;
+        return `<div class="quota-card">${top}<p class="quota-msg">${esc(p.message || '暂无可用额度')}</p></div>`;
       }
-      const wins = p.windows.slice(0, 2).map(w => {
+      const wins = p.windows.slice(0, 4).map(w => {
         const rem = Number(w.remaining_pct || 0);
         const tone = meterTone(key, rem);
         const pctCls = tone === 'danger' ? 'win-pct danger' : (tone === 'warn' ? 'win-pct warn' : 'win-pct');
+        const width = Math.max(0, Math.min(100, rem)).toFixed(1);
         return `<div class="win-row">
-          <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="${pctCls}">剩 ${rem.toFixed(0)}%</span></div>
-          <div class="meter ${tone}"><i style="width:${Math.max(0, Math.min(100, rem)).toFixed(1)}%"></i></div>
+          <div class="win-line">
+            <span class="win-label" title="${esc(w.label)}">${compactWinLabelHtml(w.label)}</span>
+            <span class="${pctCls}">剩 ${rem.toFixed(0)}%</span>
+          </div>
+          <div class="meter ${tone}"><i style="width:${width}%"></i></div>
         </div>`;
       }).join('');
-      return `<div class="quota-card"><div class="quota-top">${head}<span class="${badgeCls}">${esc(badgeTxt)}</span></div>${wins}</div>`;
+      return `<div class="quota-card">${top}<div class="quota-windows">${wins}</div></div>`;
     }).join('');
   }
 
@@ -298,89 +319,74 @@
       el('streakStrip').innerHTML = '';
       return;
     }
-    const firstDate = new Date(days[0].day + 'T00:00:00');
-    const startPad = firstDate.getDay();
+    const startPad = new Date(days[0].day + 'T00:00:00').getDay();
     const cell = 15;
     const gap = 3;
-    const leftPad = 32;
-    const topPad = 26;
-    const totalCells = startPad + days.length;
-    const weeks = Math.ceil(totalCells / 7);
-    const gridW = weeks * (cell + gap) - gap;
-    const gridH = 7 * (cell + gap) - gap;
-    const width = leftPad + gridW + 10;
-    const height = topPad + gridH + 10;
-
-    // 7-step soft blue quantile ramp on #f9fafb mat with tight 3px spacing avoids Hermann grey-dot illusion.
+    const pitch = cell + gap;
+    const leftPad = 30;
+    const topPad = 21;
+    const weeks = Math.ceil((startPad + days.length) / 7);
+    const gridWidth = weeks * pitch - gap;
+    const gridHeight = 7 * pitch - gap;
+    const width = leftPad + gridWidth + 5;
+    const height = topPad + gridHeight + 2;
     const palette = ['#edf1f5', '#dbe8f3', '#bed6ed', '#9bbfe3', '#78a5d4', '#5688c1', '#3869a6'];
     const activeSorted = days.map(d => Number(d.total_tokens || 0)).filter(v => v > 0).sort((a, b) => a - b);
-    const cuts = [0.16, 0.33, 0.50, 0.67, 0.84].map(q =>
+    const cuts = [.16, .33, .5, .67, .84].map(q =>
       activeSorted.length ? activeSorted[Math.min(activeSorted.length - 1, Math.floor(q * activeSorted.length))] : 0
     );
-
     const rects = [];
-    const monthLabels = [];
-    let lastMonth = -1;
-    let lastLabelX = -100;
+    const months = [];
     let activeDays = 0;
     let bestDay = null;
     let curRun = 0;
     let longestRun = 0;
-
     days.forEach((d, i) => {
-      const idx = startPad + i;
-      const col = Math.floor(idx / 7);
-      const row = idx % 7;
-      const x = leftPad + col * (cell + gap);
-      const y = topPad + row * (cell + gap);
+      const index = startPad + i;
+      const col = Math.floor(index / 7);
+      const row = index % 7;
+      const x = leftPad + col * pitch;
+      const y = topPad + row * pitch;
       const tok = Number(d.total_tokens || 0);
-      let lvl = 0;
+      let level = 0;
       if (tok > 0) {
         activeDays++;
         curRun++;
-        if (curRun > longestRun) longestRun = curRun;
+        longestRun = Math.max(longestRun, curRun);
         if (!bestDay || tok > Number(bestDay.total_tokens)) bestDay = d;
-        lvl = 1;
-        for (let c = 0; c < cuts.length; c++) {
-          if (tok > cuts[c]) lvl = c + 2;
+        level = 1;
+        for (let k = 0; k < cuts.length; k++) {
+          if (tok > cuts[k]) level = k + 2;
         }
       } else {
         curRun = 0;
       }
-      const m = Number(d.day.slice(5, 7));
-      if (row === 0 && m !== lastMonth) {
-        lastMonth = m;
-        if (x - lastLabelX >= 36 && col >= 2) {
-          lastLabelX = x;
-          monthLabels.push(`<text x="${x}" y="16" font-size="12.5" fill="#677180">${m}月</text>`);
-        }
+      const monthKey = d.day.slice(0, 7);
+      if (!months.length || months[months.length - 1].key !== monthKey) {
+        months.push({ key: monthKey, x, month: Number(d.day.slice(5, 7)) });
       }
-      rects.push(
-        `<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="4" fill="${palette[lvl]}" data-day="${esc(d.day)}" data-tok="${tok}" data-cost="${Number(d.cost_usd || 0)}" data-calls="${Number(d.call_count || 0)}" class="heat-cell" />`
-      );
+      rects.push(`<rect x="${x}" y="${y}" width="${cell}" height="${cell}" rx="4" fill="${palette[level]}" data-day="${esc(d.day)}" data-tok="${tok}" data-cost="${Number(d.cost_usd || 0)}" data-calls="${Number(d.call_count || 0)}" class="heat-cell" />`);
     });
-
+    const monthLabels = months.slice(-12).map(m => {
+      const x = Math.min(m.x, width - 38);
+      return `<text x="${x}" y="15" font-size="14">${m.month}月</text>`;
+    }).join('');
     const weekLabels = [
-      { row: 1, txt: '一' },
-      { row: 3, txt: '三' },
-      { row: 5, txt: '五' }
-    ].map(w => `<text x="6" y="${topPad + w.row * (cell + gap) + 12}" font-size="12.5" fill="#677180">${w.txt}</text>`);
-
-    const mat = `<rect x="${leftPad - 6}" y="${topPad - 6}" width="${gridW + 12}" height="${gridH + 12}" rx="10" fill="#f9fafb" />`;
-    wrap.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="全年活跃热力图">
-      ${monthLabels.join('')}
-      ${weekLabels.join('')}
-      ${mat}
+      { row: 1, text: '一' },
+      { row: 3, text: '三' },
+      { row: 5, text: '五' }
+    ].map(w => `<text x="6" y="${topPad + w.row * pitch + 12}" font-size="14">${w.text}</text>`).join('');
+    wrap.innerHTML = `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="全年活跃热力图">
+      ${monthLabels}
+      ${weekLabels}
       ${rects.join('')}
     </svg>`;
-
     el('streakStrip').innerHTML = [
       `<div class="streak-box"><span>全年活跃天数</span><strong>${activeDays} 天</strong></div>`,
       `<div class="streak-box"><span>当前连续活跃</span><strong>${curRun} 天</strong></div>`,
       `<div class="streak-box"><span>最长连续活跃</span><strong>${longestRun} 天</strong></div>`,
       `<div class="streak-box"><span>单日峰值（${bestDay ? esc(bestDay.day.slice(5)) : '—'}）</span><strong>${bestDay ? esc(fmtTokens(bestDay.total_tokens)) : '—'}</strong></div>`
     ].join('');
-
     wrap.querySelectorAll('.heat-cell').forEach(node => {
       node.addEventListener('mousemove', evt => {
         const d = node.getAttribute('data-day');
@@ -398,50 +404,54 @@
     const isCost = state.trendMetric === 'cost';
     const vals = (days || []).map(d => isCost ? Number(d.cost_usd || 0) : Number(d.total_tokens || 0));
     const total = vals.reduce((a, b) => a + b, 0);
-    el('daily30Meta').textContent = isCost
-      ? '近 30 天合计 ' + fmtCny(total)
-      : '近 30 天合计 ' + fmtTokens(total);
+    el('daily30Meta').textContent = '合计 ' + (isCost ? fmtCny(total) : fmtTokens(total));
     if (!days || !days.length) {
       wrap.innerHTML = '<div class="empty-cell">暂无走势数据</div>';
       return;
     }
-    const maxVal = Math.max(isCost ? 0.01 : 1, ...vals);
-    const w = 640;
-    const h = 236;
-    const padL = 62;
-    const padR = 10;
-    const padT = 18;
-    const padB = 34;
-    const plotW = w - padL - padR;
-    const plotH = h - padT - padB;
-    const step = plotW / days.length;
-    const barW = Math.max(7, step - 5);
-
-    const grid = [0, 0.5, 1].map(f => {
-      const y = padT + plotH * (1 - f);
-      const lbl = isCost ? fmtCny(maxVal * f) : fmtTokens(maxVal * f);
-      return `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#e9edf2" stroke-dasharray="${f === 0 ? '' : '4 4'}" />
-        <text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="13" fill="#677180">${esc(lbl)}</text>`;
-    });
-
     const peakVal = Math.max(...vals);
+    const peakIndex = peakVal > 0 ? vals.indexOf(peakVal) : -1;
+    const maxVal = Math.max(isCost ? 0.01 : 1, peakVal);
+    const plotLeft = 21;
+    const plotRight = 95;
+    const plotTop = 7;
+    const plotBottom = 85;
+    const plotHeight = plotBottom - plotTop;
+    const step = (plotRight - plotLeft) / days.length;
+    const barWidth = Math.min(5, step * .72);
+    const grid = [0, .5, 1].map(f => {
+      const y = plotBottom - plotHeight * f;
+      const label = isCost ? fmtCny(maxVal * f) : fmtTokens(maxVal * f);
+      return `<line x1="${plotLeft}%" y1="${y}%" x2="${plotRight}%" y2="${y}%" stroke="#e6ebf2" stroke-dasharray="${f === 0 ? 'none' : '3 4'}" />
+        <text x="19%" y="${y}%" dy="4" text-anchor="end" font-size="14">${esc(label)}</text>`;
+    }).join('');
     const bars = days.map((d, i) => {
-      const v = vals[i];
-      const bh = v > 0 ? Math.max(3, (v / maxVal) * plotH) : 0;
-      const x = padL + i * step + (step - barW) / 2;
-      const y = padT + plotH - bh;
-      const fill = v <= 0 ? '#eff2f6' : (v === peakVal ? '#318b78' : '#92add7');
-      const lbl = (i === 0 || i === 14 || i === days.length - 1)
-        ? `<text x="${x + barW / 2}" y="${h - 9}" text-anchor="middle" font-size="13" fill="#677180">${esc(d.day.slice(5))}</text>`
+      const value = vals[i];
+      const height = value > 0 ? Math.max(1.5, value / maxVal * plotHeight) : 0;
+      const center = plotLeft + (i + .5) * step;
+      const x = center - barWidth / 2;
+      const y = plotBottom - height;
+      const fill = i === peakIndex ? 'url(#dailyPeakFill)' : 'url(#dailyBarFill)';
+      const showDate = i === 0 || i === days.length - 1 || (days.length >= 20 && i === 14);
+      const label = showDate
+        ? `<text x="${center}%" y="97%" text-anchor="middle" font-size="14">${esc(d.day.slice(5))}</text>`
         : '';
-      return `<rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="3.5" fill="${fill}" data-day="${esc(d.day)}" data-tok="${Number(d.total_tokens || 0)}" data-cost="${Number(d.cost_usd || 0)}" data-calls="${Number(d.call_count || 0)}" class="bar-cell" />${lbl}`;
-    });
-
-    wrap.innerHTML = `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="近 30 天用量走势">
-      ${grid.join('')}
-      ${bars.join('')}
+      return `<rect x="${x}%" y="${y}%" width="${barWidth}%" height="${height}%" rx="3" fill="${fill}" data-day="${esc(d.day)}" data-tok="${Number(d.total_tokens || 0)}" data-cost="${Number(d.cost_usd || 0)}" data-calls="${Number(d.call_count || 0)}" class="bar-cell" />${label}`;
+    }).join('');
+    wrap.innerHTML = `<svg width="100%" height="100%" role="img" aria-label="近 30 天${isCost ? '花销' : '用量'}走势">
+      <defs>
+        <linearGradient id="dailyBarFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#729ad8" />
+          <stop offset="100%" stop-color="#c3d6ef" />
+        </linearGradient>
+        <linearGradient id="dailyPeakFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#285ba8" />
+          <stop offset="100%" stop-color="#7b9fd8" />
+        </linearGradient>
+      </defs>
+      ${grid}
+      ${bars}
     </svg>`;
-
     wrap.querySelectorAll('.bar-cell').forEach(node => {
       node.addEventListener('mousemove', evt => {
         const d = node.getAttribute('data-day');
@@ -464,7 +474,7 @@
       return;
     }
     const maxTok = Math.max(1, ...rows.map(r => Number(r.total_tokens || 0)));
-    const body = rows.slice(0, 7).map(r => {
+    const body = rows.slice(0, 5).map(r => {
       const pct = Math.max(3, Math.round((Number(r.total_tokens || 0) / maxTok) * 100));
       const barColor = mode === 'clients' ? clientInfo(r.client).color : '#2c5cc5';
       const labelCell = mode === 'clients'
@@ -637,14 +647,24 @@
   }
 
   function renderLimitsDetail(items) {
-    const order = ['claude', 'codex', 'antigravity'];
+    const baseOrder = ['claude', 'codex', 'antigravity'];
     const byKey = new Map(items.map(x => [x.provider, x]));
+    const order = baseOrder.slice().sort((a, b) => {
+      const pa = byKey.get(a);
+      const pb = byKey.get(b);
+      const oka = pa && pa.status === 'ok' && pa.windows && pa.windows.length ? 0 : 1;
+      const okb = pb && pb.status === 'ok' && pb.windows && pb.windows.length ? 0 : 1;
+      if (oka !== okb) return oka - okb;
+      return baseOrder.indexOf(a) - baseOrder.indexOf(b);
+    });
     el('limitsDetailGrid').innerHTML = order.map(key => {
       const p = byKey.get(key);
       const info = clientInfo(key);
       const head = `<div class="provider-id">${toolBadge(key, false)}<span>${esc(info.label)}</span></div>`;
       if (!p) {
-        return `<div class="limit-detail-card"><div class="quota-top">${head}<span class="src-badge muted">等待中</span></div><p class="quota-msg">暂未拉取到额度记录。</p></div>`;
+        return `<div class="limit-detail-card is-compact">
+          <div class="quota-top">${head}<div class="limit-head-right"><span class="limit-inline-msg">暂未拉取到额度记录</span><span class="src-badge muted">等待中</span></div></div>
+        </div>`;
       }
       const badgeCls = p.status === 'unavailable'
         ? 'src-badge muted'
@@ -654,21 +674,31 @@
         : (p.status !== 'ok' ? '异常' : (SOURCE_LABEL[p.source] || p.source));
       const updated = '更新于 ' + fmtRelative(p.updated_at_ms);
       if (p.status !== 'ok' || !p.windows || !p.windows.length) {
-        return `<div class="limit-detail-card"><div class="quota-top">${head}<span class="${badgeCls}">${esc(badgeTxt)}</span></div><p class="quota-msg">${esc(p.message || '暂无可用额度')}</p><p class="limit-updated">${esc(updated)}</p></div>`;
+        return `<div class="limit-detail-card is-compact">
+          <div class="quota-top">
+            <div class="limit-compact-left">${head}<span class="limit-inline-msg">${esc(p.message || '暂无可用额度')}</span></div>
+            <div class="limit-head-right"><span class="limit-time">${esc(updated)}</span><span class="${badgeCls}">${esc(badgeTxt)}</span></div>
+          </div>
+        </div>`;
       }
       const wins = p.windows.map(w => {
         const rem = Number(w.remaining_pct || 0);
         const tone = meterTone(key, rem);
         const pctCls = tone === 'danger' ? 'win-pct danger' : (tone === 'warn' ? 'win-pct warn' : 'win-pct');
         const cd = fmtCountdown(w.reset_at_ms);
-        return `<div class="win-row">
+        return `<div class="limit-win-tile">
           <div class="win-line"><span class="win-label">${esc(w.label)}</span><span class="${pctCls}">剩 ${rem.toFixed(1)}%</span></div>
           <div class="meter ${tone}"><i style="width:${Math.max(0, Math.min(100, rem)).toFixed(1)}%"></i></div>
           <div class="limit-reset">${esc(cd || '已用 ' + Number(w.used_pct || 0).toFixed(1) + '%')}</div>
         </div>`;
       }).join('');
+      const gridCls = p.windows.length === 1 ? 'limit-windows-grid single' : 'limit-windows-grid';
       const note = p.message ? `<p class="limit-reset">${esc(p.message)}</p>` : '';
-      return `<div class="limit-detail-card"><div class="quota-top">${head}<span class="${badgeCls}">${esc(badgeTxt)}</span></div>${wins}${note}<p class="limit-updated">${esc(updated)}</p></div>`;
+      return `<div class="limit-detail-card">
+        <div class="quota-top">${head}<div class="limit-head-right"><span class="limit-time">${esc(updated)}</span><span class="${badgeCls}">${esc(badgeTxt)}</span></div></div>
+        <div class="${gridCls}">${wins}</div>
+        ${note}
+      </div>`;
     }).join('');
   }
 
@@ -738,7 +768,9 @@
 
     document.querySelectorAll('#tbItemChecks .tb-check').forEach(btn => {
       const k = btn.getAttribute('data-key');
-      btn.classList.toggle('active', Boolean(cfg[k]));
+      const checked = Boolean(cfg[k]);
+      btn.classList.toggle('active', checked);
+      btn.setAttribute('aria-pressed', String(checked));
     });
     document.querySelectorAll('#tbQuotaWindowTabs .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-qwin') === (cfg.quota_window || 'weekly'));
@@ -1008,8 +1040,13 @@
   });
 
   document.querySelectorAll('#clientChips .chip').forEach(btn => {
+    const c = btn.getAttribute('data-client');
+    if (c && c !== 'all') {
+      const label = btn.textContent.trim();
+      btn.innerHTML = `${toolBadge(c, true)}<span>${esc(label)}</span>`;
+    }
     btn.addEventListener('click', () => {
-      state.clientFilter = btn.getAttribute('data-client');
+      state.clientFilter = c;
       state.page = 1;
       document.querySelectorAll('#clientChips .chip').forEach(b => b.classList.toggle('active', b === btn));
       loadSessions();
@@ -1132,6 +1169,36 @@
       else if (el('updateBanner')) el('updateBanner').hidden = true;
     });
   }
+
+  const postWinIpc = msg => {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(msg);
+    }
+  };
+  const topResize = el('winTopResize');
+  if (topResize) {
+    topResize.addEventListener('mousedown', evt => {
+      if (evt.button === 0) {
+        evt.preventDefault();
+        postWinIpc('win_resize_n');
+      }
+    });
+  }
+  document.querySelectorAll('[data-win-drag]').forEach(zone => {
+    zone.addEventListener('mousedown', evt => {
+      if (evt.button !== 0) return;
+      if (evt.target.closest('button, input, select, a, .seg-group, .chip-group, .win-controls')) return;
+      evt.preventDefault();
+      if (evt.detail === 2) {
+        postWinIpc('win_max');
+      } else {
+        postWinIpc('win_drag');
+      }
+    });
+  });
+  if (el('winMinBtn')) el('winMinBtn').addEventListener('click', () => postWinIpc('win_min'));
+  if (el('winMaxBtn')) el('winMaxBtn').addEventListener('click', () => postWinIpc('win_max'));
+  if (el('winCloseBtn')) el('winCloseBtn').addEventListener('click', () => postWinIpc('win_close'));
 
   loadUpdateStatus(false);
   loadOverview().then(() => {
