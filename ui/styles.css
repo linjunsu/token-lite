@@ -569,8 +569,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 .tb-pv-stat span { font-size: 14px; opacity: 0.78; }
 .tb-pv-stat strong { font-size: 14px; font-weight: 600; }
 .tb-pv-cols { display: inline-flex; gap: 16px; }
-.tb-pv-col { display: flex; flex-direction: column; gap: 2px; min-width: 96px; }
-.tb-pv-line { display: flex; justify-content: space-between; gap: 10px; line-height: 1.3; font-size: 14px; }
+.tb-pv-col { display: flex; flex-direction: column; gap: 2px; min-width: 108px; }
+.tb-pv-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; line-height: 1.3; font-size: 14px; }
+.tb-pv-lbl { display: inline-flex; align-items: center; gap: 5px; }
+.tb-pv-ic { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 13px; flex: none; }
+.tb-pv-ic.inv svg { filter: brightness(0) invert(1); opacity: 0.94; }
 .tb-item-grid { display: flex; flex-wrap: wrap; gap: 10px; }
 .tb-check {
   display: inline-flex;

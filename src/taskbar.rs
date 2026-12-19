@@ -878,7 +878,7 @@ mod imp {
             if self.config.show_antigravity {
                 out.push(DisplayItem::Quota {
                     brand_idx: 2,
-                    short_label: "AG",
+                    short_label: "Agy",
                     pct: self.data.antigravity,
                     brand_col_dark: (92, 155, 255),
                     brand_col_light: (37, 99, 235),
@@ -923,7 +923,7 @@ mod imp {
             let fm = self.font_mult() as f64;
             if self.config.style == "compact" {
                 let cols = items.len().div_ceil(2).max(1) as f64;
-                let col_w = 88.0 * fm.clamp(0.92, 1.12);
+                let col_w = 104.0 * fm.clamp(0.92, 1.12);
                 16.0 + cols * col_w + (cols - 1.0) * 10.0
             } else {
                 let mut total = 16.0;
@@ -1047,7 +1047,11 @@ mod imp {
             let light = is_light_taskbar();
             let pal = ThemePalette::for_config(&self.config);
             let items = self.active_items();
-            let icon_px = (12.0 * scale).round().max(10.0) as u32;
+            let icon_px = if self.config.style == "compact" {
+                (10.5 * scale * fm).round().clamp(9.0, 22.0) as u32
+            } else {
+                (12.0 * scale).round().max(10.0) as u32
+            };
             self.ensure_masks(icon_px);
 
             unsafe {
@@ -1192,13 +1196,13 @@ mod imp {
                                 pal.label_dark
                             };
 
-                            let (label, value, val_col) = match item {
+                            let (label, value, val_col, compact_icon) = match item {
                                 DisplayItem::Quota {
+                                    brand_idx,
                                     short_label,
                                     pct,
                                     brand_col_dark,
                                     brand_col_light,
-                                    ..
                                 } => {
                                     let vc = match pct {
                                         None => {
@@ -1235,11 +1239,20 @@ mod imp {
                                             }
                                         }
                                     };
+                                    let ic_rgb = if pal.use_brand_arcs {
+                                        if light { *brand_col_light } else { *brand_col_dark }
+                                    } else {
+                                        (
+                                            ((base_lbl >> 16) & 0xff) as u8,
+                                            ((base_lbl >> 8) & 0xff) as u8,
+                                            (base_lbl & 0xff) as u8,
+                                        )
+                                    };
                                     let v = match pct {
                                         Some(p) => format!("{}%", p.round() as i32),
                                         None => "—".to_string(),
                                     };
-                                    (*short_label, v, vc)
+                                    (*short_label, v, vc, Some((*brand_idx, ic_rgb)))
                                 }
                                 DisplayItem::Stat { label, value } => {
                                     let vc = if col % 2 == 1 {
@@ -1249,16 +1262,25 @@ mod imp {
                                     } else {
                                         pal.val_dark
                                     };
-                                    (*label, value.clone(), vc)
+                                    (*label, value.clone(), vc, None)
                                 }
+                            };
+
+                            let label_x = if let Some((bidx, (ir, ig, ib))) = compact_icon {
+                                let ix = cx.round() as i32;
+                                let iy = (ry + (row_h - icon_px as f32) * 0.5).round() as i32;
+                                icon_draws.push((bidx, ix, iy, ir, ig, ib));
+                                cx + (icon_px as f32) + 4.0 * scale
+                            } else {
+                                cx
                             };
 
                             if !font_lbl.is_null() && !fmt_left.is_null() {
                                 let wlbl = wide(label);
                                 let lrc = RectF {
-                                    x: cx,
+                                    x: label_x,
                                     y: ry,
-                                    w: col_w * 0.56,
+                                    w: (col_w - (label_x - cx) - 24.0 * scale).max(26.0),
                                     h: row_h,
                                 };
                                 let mut br: *mut c_void = null_mut();

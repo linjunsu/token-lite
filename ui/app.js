@@ -781,7 +781,7 @@
     const items = [];
     if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: pickRem('claude'), col: '#d97757' });
     if (cfg.show_codex) items.push({ type: 'q', key: 'codex', short: 'Codex', pct: pickRem('codex'), col: '#e2e8f0' });
-    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'AG', pct: pickRem('antigravity'), col: '#5c9bff' });
+    if (cfg.show_antigravity) items.push({ type: 'q', key: 'antigravity', short: 'Agy', pct: pickRem('antigravity'), col: '#5c9bff' });
     if (cfg.show_today_cost) items.push({ type: 's', label: '今日', value: fmtCny(tray.today_cost_usd || 0) });
     if (cfg.show_today_tokens) items.push({ type: 's', label: '用量', value: fmtTokens(tray.today_tokens || 0) });
     if (cfg.show_speed) {
@@ -809,7 +809,10 @@
           const vc = it.type === 'q' && it.pct !== null && it.pct < 15
             ? '#ff8c86'
             : (ci % 2 === 1 ? pal.col2 : pal.val);
-          return `<div class="tb-pv-line"><span style="color:${lc}">${esc(lbl)}</span><strong style="color:${vc}">${esc(val)}</strong></div>`;
+          const ic = it.type === 'q'
+            ? `<span class="tb-pv-ic ${it.key === 'codex' ? 'inv' : ''}"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">${clientInfo(it.key).svg}</svg></span>`
+            : '';
+          return `<div class="tb-pv-line"><span class="tb-pv-lbl" style="color:${lc}">${ic}${esc(lbl)}</span><strong style="color:${vc}">${esc(val)}</strong></div>`;
         }).join('')}</div>`;
       }).join('')}</div>`;
     } else {

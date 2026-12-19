@@ -24,6 +24,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO_SLUG: &str = "linjunsu/token-lite";
 const RELEASE_API_URL: &str = "https://api.github.com/repos/linjunsu/token-lite/releases/latest";
+const RELEASE_WEB_LATEST_URL: &str = "https://github.com/linjunsu/token-lite/releases/latest";
 const ALLOWED_HTML_PREFIX: &str = "https://github.com/linjunsu/token-lite/";
 const RELEASE_ASSET_NAME: &str = "token-lite.exe";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
@@ -402,6 +403,58 @@ fn summarize_release_notes(raw: &str) -> String {
     }
 }
 
+pub fn parse_redirect_location(location: &str) -> Result<ReleaseInfo> {
+    let trimmed = location.trim();
+    let tag_part = trimmed
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.split(['?', '#', '/']).next().unwrap_or(""))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("尚未发布正式版本"))?;
+    let (maj, min, pat) = parse_stable_semver(tag_part)
+        .ok_or_else(|| anyhow!("远端版本号格式非正式稳定版: {tag_part}"))?;
+    let version = format!("{maj}.{min}.{pat}");
+    Ok(ReleaseInfo {
+        version,
+        release_url: format!("https://github.com/{REPO_SLUG}/releases/tag/{tag_part}"),
+        download_url: format!(
+            "https://github.com/{REPO_SLUG}/releases/download/{tag_part}/{RELEASE_ASSET_NAME}"
+        ),
+        checksum_url: format!(
+            "https://github.com/{REPO_SLUG}/releases/download/{tag_part}/{CHECKSUM_ASSET_NAME}"
+        ),
+        release_notes: String::new(),
+        published_at: None,
+        asset_size: None,
+    })
+}
+
+fn fetch_latest_via_web_redirect(web_url: &str) -> Result<ReleaseInfo> {
+    let mut b = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(12))
+        .redirects(0);
+    if let Some(proxy_url) = detect_proxy_url(web_url) {
+        if let Ok(p) = ureq::Proxy::new(&proxy_url) {
+            b = b.proxy(p);
+        }
+    }
+    let agent = b.build();
+    let resp = agent
+        .get(web_url)
+        .set("User-Agent", &format!("token-lite/{CURRENT_VERSION}"))
+        .call();
+    match resp {
+        Ok(r) => {
+            if let Some(loc) = r.header("location") {
+                return parse_redirect_location(loc);
+            }
+            parse_redirect_location(r.get_url())
+        }
+        Err(ureq::Error::Status(404, _)) => bail!("尚未发布正式版本"),
+        Err(_) => bail!("无法连接 GitHub 检查更新"),
+    }
+}
+
 pub fn fetch_latest_release(api_url_override: Option<&str>) -> Result<ReleaseInfo> {
     let url = api_url_override.unwrap_or(RELEASE_API_URL);
     let allow_http = api_url_override.is_some();
@@ -412,13 +465,23 @@ pub fn fetch_latest_release(api_url_override: Option<&str>) -> Result<ReleaseInf
         .set("User-Agent", &format!("token-lite/{CURRENT_VERSION}"))
         .call();
 
-    let body: Value = match resp {
-        Ok(r) => r.into_json::<Value>().context("解析更新响应失败")?,
+    match resp {
+        Ok(r) => {
+            let body = r.into_json::<Value>().context("解析更新响应失败")?;
+            parse_release_json(&body, allow_http)
+        }
         Err(ureq::Error::Status(404, _)) => bail!("尚未发布正式版本"),
+        // Shared proxy exit IPs frequently hit GitHub's 60 req/hr unauthenticated API limit;
+        // fall back transparently to the rate-limit-free web `/releases/latest` 302 redirect.
+        Err(ureq::Error::Status(403 | 429, _)) if api_url_override.is_none() => {
+            fetch_latest_via_web_redirect(RELEASE_WEB_LATEST_URL)
+        }
         Err(ureq::Error::Status(403 | 429, _)) => bail!("GitHub 接口暂时限流，稍后会自动重试"),
+        Err(_) if api_url_override.is_none() => {
+            fetch_latest_via_web_redirect(RELEASE_WEB_LATEST_URL)
+        }
         Err(_) => bail!("无法连接 GitHub 检查更新"),
-    };
-    parse_release_json(&body, allow_http)
+    }
 }
 
 /// Downloads `SHA256SUMS.txt` and `token-lite.exe` into `staged_new`, then verifies PE magic + SHA-256.
@@ -667,6 +730,31 @@ mod tests {
             Some("socks5://127.0.0.1:1080".to_string())
         );
         assert_eq!(normalize_windows_proxy("   "), None);
+    }
+
+    #[test]
+    fn parse_redirect_location_extracts_stable_release_urls() {
+        let r = parse_redirect_location(
+            "https://github.com/linjunsu/token-lite/releases/tag/v0.2.0",
+        )
+        .unwrap();
+        assert_eq!(r.version, "0.2.0");
+        assert_eq!(
+            r.download_url,
+            "https://github.com/linjunsu/token-lite/releases/download/v0.2.0/token-lite.exe"
+        );
+        assert_eq!(
+            r.checksum_url,
+            "https://github.com/linjunsu/token-lite/releases/download/v0.2.0/SHA256SUMS.txt"
+        );
+        // Relative location header also supported; prerelease and bare /releases rejected.
+        let rel = parse_redirect_location("/linjunsu/token-lite/releases/tag/v1.3.4").unwrap();
+        assert_eq!(rel.version, "1.3.4");
+        assert!(parse_redirect_location("https://github.com/linjunsu/token-lite/releases").is_err());
+        assert!(parse_redirect_location(
+            "https://github.com/linjunsu/token-lite/releases/tag/v0.2.0-rc1"
+        )
+        .is_err());
     }
 
     #[test]
