@@ -139,8 +139,18 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
     return { meta, el, arc: el.querySelector('.arc'), label: el.querySelector('.pct'), last: undefined };
   });
 
+  function scopedWindows(p) {
+    if (!p?.windows?.length) return [];
+    if (p.provider === 'antigravity') {
+      const gemini = p.windows.filter(w => /gemini/i.test(String(w.label || '')));
+      if (gemini.length) return gemini;
+    }
+    return p.windows;
+  }
+
   function pickQuota(p, mode) {
     if (p?.status !== 'ok' || !p.windows?.length) return null;
+    const wins = scopedWindows(p);
     const isWeekly = lbl => /7\s*天|weekly|7d/i.test(String(lbl || ''));
     const isFiveHour = lbl => /5\s*小时|5h|session/i.test(String(lbl || ''));
     const minOf = arr => {
@@ -148,9 +158,9 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
       return vals.length ? Math.max(0, Math.min(100, ...vals)) : null;
     };
     let v = null;
-    if (mode === 'five_hour') v = minOf(p.windows.filter(w => isFiveHour(w.label)));
-    else if (mode !== 'min') v = minOf(p.windows.filter(w => isWeekly(w.label)));
-    return v !== null ? v : minOf(p.windows);
+    if (mode === 'five_hour') v = minOf(wins.filter(w => isFiveHour(w.label)));
+    else if (mode !== 'min') v = minOf(wins.filter(w => isWeekly(w.label)));
+    return v !== null ? v : minOf(wins);
   }
 
   function render(data) {
@@ -167,8 +177,9 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
       label.textContent = pct === null ? '—' : Math.round(pct) + '%';
       arc.setAttribute('visibility', pct > 0 ? 'visible' : 'hidden');
       if (pct > 0) arc.setAttribute('stroke-dasharray', pct + ' 100');
-      const detail = p?.status === 'ok' && p.windows?.length
-        ? p.windows.slice(0, 2).map(w => `${w.label} ${Number(w.remaining_pct || 0).toFixed(1)}%`).join(' / ')
+      const detailWins = scopedWindows(p);
+      const detail = p?.status === 'ok' && detailWins.length
+        ? detailWins.slice(0, 2).map(w => `${w.label} ${Number(w.remaining_pct || 0).toFixed(1)}%`).join(' / ')
         : '额度暂不可用';
       el.title = meta.name + ' · ' + detail;
       el.setAttribute('aria-label', el.title);

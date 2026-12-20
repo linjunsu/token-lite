@@ -819,14 +819,21 @@
     const pickRem = key => {
       const p = limMap.get(key);
       if (!p || p.status !== 'ok' || !p.windows || !p.windows.length) return null;
+      const scoped = (() => {
+        if (key === 'antigravity') {
+          const gemini = p.windows.filter(w => /gemini/i.test(String(w.label || '')));
+          if (gemini.length) return gemini;
+        }
+        return p.windows;
+      })();
       const minOf = arr => {
         const vals = arr.map(w => Number(w.remaining_pct)).filter(Number.isFinite);
         return vals.length ? Math.max(0, Math.min(100, ...vals)) : null;
       };
       let v = null;
-      if (qMode === 'five_hour') v = minOf(p.windows.filter(w => /5\s*小时|5h|session/i.test(String(w.label || ''))));
-      else if (qMode !== 'min') v = minOf(p.windows.filter(w => /7\s*天|weekly|7d/i.test(String(w.label || ''))));
-      return v !== null ? v : minOf(p.windows);
+      if (qMode === 'five_hour') v = minOf(scoped.filter(w => /5\s*小时|5h|session/i.test(String(w.label || ''))));
+      else if (qMode !== 'min') v = minOf(scoped.filter(w => /7\s*天|weekly|7d/i.test(String(w.label || ''))));
+      return v !== null ? v : minOf(scoped);
     };
     const items = [];
     if (cfg.show_claude) items.push({ type: 'q', key: 'claude', short: 'Claude', pct: pickRem('claude'), col: '#d97757' });

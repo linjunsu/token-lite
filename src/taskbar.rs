@@ -181,30 +181,45 @@ fn is_five_hour_label(label: &str) -> bool {
     label.contains("5 小时") || low.contains("5h") || low.contains("session")
 }
 
+fn scoped_windows(p: &crate::db::ProviderLimits) -> Vec<&crate::db::LimitWindow> {
+    if p.provider == "antigravity" {
+        let gemini: Vec<_> = p
+            .windows
+            .iter()
+            .filter(|w| w.label.to_ascii_lowercase().contains("gemini"))
+            .collect();
+        if !gemini.is_empty() {
+            return gemini;
+        }
+    }
+    p.windows.iter().collect()
+}
+
 /// Select the displayed quota percentage for a provider according to user mode:
-/// - `"weekly"` (default): lowest 7-day weekly window, falling back to lowest overall window.
-/// - `"five_hour"`: lowest 5-hour window, falling back to lowest overall window.
-/// - `"min"`: lowest across all active windows.
+/// - For `antigravity`, scopes strictly to the `Gemini` pool when present so lower
+///   `Claude and GPT models` buckets do not override the Agy ring/menu bar percentage.
+/// - `"weekly"` (default): lowest 7-day weekly window, falling back to lowest scoped window.
+/// - `"five_hour"`: lowest 5-hour window, falling back to lowest scoped window.
+/// - `"min"`: lowest across all scoped active windows.
 pub fn pick_provider_quota(p: &crate::db::ProviderLimits, mode: &str) -> Option<f64> {
     if p.status != "ok" || p.windows.is_empty() {
         return None;
     }
+    let wins = scoped_windows(p);
     let preferred = match mode {
         "five_hour" => min_finite(
-            p.windows
-                .iter()
+            wins.iter()
                 .filter(|w| is_five_hour_label(&w.label))
                 .map(|w| w.remaining_pct),
         ),
         "min" => None,
         _ => min_finite(
-            p.windows
-                .iter()
+            wins.iter()
                 .filter(|w| is_weekly_label(&w.label))
                 .map(|w| w.remaining_pct),
         ),
     };
-    preferred.or_else(|| min_finite(p.windows.iter().map(|w| w.remaining_pct)))
+    preferred.or_else(|| min_finite(wins.iter().map(|w| w.remaining_pct)))
 }
 
 fn fmt_menubar_tokens(n: u64) -> String {
@@ -2122,6 +2137,103 @@ mod tests {
         assert_eq!(pick_provider_quota(&ag, "five_hour"), Some(64.6));
         assert_eq!(pick_provider_quota(&ag, "min"), Some(64.6));
 
+        // Regression: Antigravity summary quota must track the Gemini pool only,
+        // never pulled down by lower Claude/GPT buckets in any window mode.
+        let ag_lower_claude = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "cli".into(),
+            status: "ok".into(),
+            message: None,
+            updated_at_ms: 0,
+            windows: vec![
+                LimitWindow {
+                    label: "Gemini Models · 7 天".into(),
+                    remaining_pct: 100.0,
+                    used_pct: 0.0,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Gemini Models · 5 小时".into(),
+                    remaining_pct: 99.8,
+                    used_pct: 0.2,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Claude and GPT models · 7 天".into(),
+                    remaining_pct: 31.3,
+                    used_pct: 68.7,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Claude and GPT models · 5 小时".into(),
+                    remaining_pct: 5.0,
+                    used_pct: 95.0,
+                    reset_at_ms: None,
+                },
+            ],
+        };
+        assert_eq!(pick_provider_quota(&ag_lower_claude, "weekly"), Some(100.0));
+        assert_eq!(pick_provider_quota(&ag_lower_claude, "five_hour"), Some(99.8));
+        assert_eq!(pick_provider_quota(&ag_lower_claude, "min"), Some(99.8));
+
+        // Variant: Gemini only has 7d while Claude/GPT has 5h; five_hour fallback stays in Gemini.
+        let ag_gemini_weekly_only = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "cli".into(),
+            status: "ok".into(),
+            message: None,
+            updated_at_ms: 0,
+            windows: vec![
+                LimitWindow {
+                    label: "Gemini Models · 7 天".into(),
+                    remaining_pct: 80.0,
+                    used_pct: 20.0,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "Claude and GPT models · 5 小时".into(),
+                    remaining_pct: 10.0,
+                    used_pct: 90.0,
+                    reset_at_ms: None,
+                },
+            ],
+        };
+        assert_eq!(
+            pick_provider_quota(&ag_gemini_weekly_only, "five_hour"),
+            Some(80.0)
+        );
+
+        // Fallback: if Antigravity ever returns windows without a Gemini group label, still pick cleanly.
+        let ag_no_group_prefix = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "cli".into(),
+            status: "ok".into(),
+            message: None,
+            updated_at_ms: 0,
+            windows: vec![
+                LimitWindow {
+                    label: "7 天".into(),
+                    remaining_pct: 75.0,
+                    used_pct: 25.0,
+                    reset_at_ms: None,
+                },
+                LimitWindow {
+                    label: "5 小时".into(),
+                    remaining_pct: 90.0,
+                    used_pct: 10.0,
+                    reset_at_ms: None,
+                },
+            ],
+        };
+        assert_eq!(
+            pick_provider_quota(&ag_no_group_prefix, "weekly"),
+            Some(75.0)
+        );
+        assert_eq!(
+            pick_provider_quota(&ag_no_group_prefix, "five_hour"),
+            Some(90.0)
+        );
+
         let codex_weekly_only = ProviderLimits {
             provider: "codex".into(),
             source: "oauth".into(),
@@ -2176,6 +2288,12 @@ mod tests {
                             label: "Gemini Models · 5 小时".into(),
                             remaining_pct: 55.0,
                             used_pct: 45.0,
+                            reset_at_ms: None,
+                        },
+                        LimitWindow {
+                            label: "Claude and GPT models · 7 天".into(),
+                            remaining_pct: 31.3,
+                            used_pct: 68.7,
                             reset_at_ms: None,
                         },
                     ],
