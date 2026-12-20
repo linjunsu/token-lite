@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/macOS-Apple_Silicon_%26_Intel-0f172a?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
     <img src="https://img.shields.io/badge/Idle_CPU-0%25-16a34a?style=flat-square&logoColor=white" alt="0% Idle CPU" />
     <img src="https://img.shields.io/badge/Storage-Local_SQLite_WAL-475569?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=flat-square" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red?style=flat-square" alt="License: MITNC-1.0" /></a>
   </p>
 
   <p>
@@ -199,4 +199,4 @@ bash scripts/package_macos.sh aarch64-apple-darwin arm64 0.2.0
 
 ## License
 
-本项目采用 [MIT License](LICENSE) 开源。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 许可协议。
