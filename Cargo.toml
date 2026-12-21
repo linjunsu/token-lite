@@ -1,6 +1,6 @@
 [package]
 name = "token-lite"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight local-first AI token usage & quota desktop monitor for Windows and macOS"
 license-file = "LICENSE"
@@ -23,7 +23,7 @@ ureq = { version = "2", features = ["json"] }
 ruzstd = "0.9.1"
 tray-icon = "0.19"
 tao = "0.35"
-wry = "0.55"
+wry = { version = "0.55", features = ["transparent"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]

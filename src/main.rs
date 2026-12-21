@@ -1676,8 +1676,14 @@ fn main() {
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_additional_browser_args(WEBVIEW_ARGS);
+    #[cfg(target_os = "macos")]
+    let dock_wvb = dock_wvb.with_background_color((0, 0, 0, 0));
     let dock_webview = match dock_wvb.build(&dock_window) {
-        Ok(wv) => Some(wv),
+        Ok(wv) => {
+            #[cfg(target_os = "macos")]
+            let _ = wv.set_background_color((0, 0, 0, 0));
+            Some(wv)
+        }
         Err(err) => {
             let _ = std::fs::write(data_dir.join("dock_err.log"), format!("{err:?}\n"));
             state.dock_visible.store(false, Ordering::SeqCst);
@@ -2056,4 +2062,26 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod macos_transparent_tests {
+    #[test]
+    fn cargo_enables_wry_transparent_feature_for_macos_dock() {
+        let cargo_toml = include_str!("../Cargo.toml");
+        let has_wry_transparent = cargo_toml
+            .lines()
+            .any(|l| l.trim_start().starts_with("wry") && l.contains("\"transparent\""));
+        assert!(
+            has_wry_transparent,
+            "wry must enable the `transparent` feature so macOS WKWebView honors drawsBackground=NO"
+        );
+    }
+
+    #[test]
+    fn dock_html_declares_inline_transparent_canvas() {
+        let html = include_str!("../ui/dock.html");
+        assert!(html.contains("<html lang=\"zh-CN\" style=\"background:transparent\">"));
+        assert!(html.contains("<body style=\"background:transparent\">"));
+    }
 }
