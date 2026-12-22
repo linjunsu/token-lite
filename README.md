@@ -88,7 +88,15 @@
 
 ### 4. 三家官方剩余额度与重置倒计时
 
-后台每 60 秒静默刷新 Claude、Codex 与 Antigravity 的官方接口或本地 CLI 额度，展示各周期窗口余量与精确重置倒计时。
+后台每 60 秒静默刷新 Codex 与 Antigravity 的官方接口或本地 CLI 额度，展示各周期窗口余量与精确重置倒计时。Claude 的额度接口有限流，每 3 分钟查一次；被限流时自动拉长间隔，并保留上次查到的额度。
+
+> **让 Claude 额度实时更新（可选）**：Claude Code 每次回复都会把额度交给[状态栏脚本](https://code.claude.com/docs/en/statusline)。在你的脚本里把它存下来，Token Lite 就直接读这份，基本不再请求接口：
+>
+> ```js
+> // data 是状态栏脚本从 stdin 读到的 JSON
+> if (data.rate_limits) fs.writeFileSync(path.join(os.homedir(), '.claude', 'token-lite-rate-limits.json'),
+>   JSON.stringify({ at: Date.now(), rate_limits: data.rate_limits }));
+> ```
 
 <div align="center">
   <img src="docs/images/feature-limits.png" alt="三家官方剩余额度详情" width="100%" />

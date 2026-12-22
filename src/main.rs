@@ -909,17 +909,14 @@ impl AppState {
         true
     }
 
-    fn trigger_limits_refresh(self: &Arc<Self>) -> bool {
+    fn trigger_limits_refresh(self: &Arc<Self>, manual: bool) -> bool {
         if self.limits_refreshing.swap(true, Ordering::SeqCst) {
             return false;
         }
         let st = self.clone();
         std::thread::spawn(move || {
-            let items = limits::fetch_all();
             if let Ok(conn) = st.open_conn() {
-                for lim in &items {
-                    let _ = db::save_limits(&conn, lim);
-                }
+                limits::refresh(&conn, manual);
             }
             st.limits_refreshing.store(false, Ordering::SeqCst);
             (st.notify_taskbar_data)();
@@ -1202,7 +1199,7 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             }))
         }
         ("POST", "/api/limits/refresh") => {
-            let started = st.trigger_limits_refresh();
+            let started = st.trigger_limits_refresh(true);
             server::Response::json(&json!({
                 "started": started,
                 "refreshing": st.limits_refreshing.load(Ordering::SeqCst),
@@ -1397,10 +1394,7 @@ fn main() {
 
     if args.fetch_limits {
         let conn = db::open_db(&db_path).expect("无法打开本地数据库");
-        let items = limits::fetch_all();
-        for lim in &items {
-            let _ = db::save_limits(&conn, lim);
-        }
+        let items = limits::refresh(&conn, true);
         write_json_output(args.out_path.as_deref(), &json!({ "limits": items }));
         return;
     }
@@ -1449,7 +1443,7 @@ fn main() {
         });
         if !args.no_scan {
             st.trigger_scan();
-            st.trigger_limits_refresh();
+            st.trigger_limits_refresh(false);
         }
         let h_st = st.clone();
         let handler = Arc::new(move |req: &server::Request| handle_request(&h_st, req));
@@ -1545,7 +1539,7 @@ fn main() {
     // Initial scan & quota fetch (non-blocking)
     if !args.no_scan {
         state.trigger_scan();
-        state.trigger_limits_refresh();
+        state.trigger_limits_refresh(false);
     }
 
     // Periodic incremental scan every 60s
@@ -1555,11 +1549,11 @@ fn main() {
         scan_loop_state.trigger_scan();
     });
 
-    // Periodic quota refresh every 60s (fast enough to feel live without tripping OAuth 429 limits)
+    // Periodic quota refresh every 60s; limits::refresh decides when Claude's rate-limited endpoint is due
     let lim_loop_state = state.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
-        lim_loop_state.trigger_limits_refresh();
+        lim_loop_state.trigger_limits_refresh(false);
     });
 
     // Lightweight sync every 15s: taskbar anchor, Explorer restarts, displays plugged in or out
@@ -1763,7 +1757,7 @@ fn main() {
                 }),
                 on_refresh: Arc::new(move || {
                     cb_ref.trigger_scan();
-                    cb_ref.trigger_limits_refresh();
+                    cb_ref.trigger_limits_refresh(true);
                 }),
                 on_toggle_dock: Arc::new(move || {
                     let _ = cb_dock.send_event(UserEvent::ToggleDock);
@@ -2102,7 +2096,7 @@ fn main() {
                 }
                 "refresh" => {
                     ev_state.trigger_scan();
-                    ev_state.trigger_limits_refresh();
+                    ev_state.trigger_limits_refresh(true);
                 }
                 "check_update" => {
                     show_main();
