@@ -6,7 +6,10 @@
 //! block's timestamp, and TTFT = first token - the matching `api-request` line. A reply that opens
 //! with plain text has no recorded first token -> has_stream_timing stays false, only e2e is known.
 
-use super::{bytes_contains, file_meta, head_sha256, parse_ts_ms, save_file_cursor, ClientScanStats};
+use super::{
+    bytes_contains, file_meta, head_sha256, parse_ts_ms, reply_durations, save_file_cursor, ClientScanStats,
+    BACKFILL_BUDGET,
+};
 use crate::db::{self, CallRecord, SessionPatch};
 use crate::pricing::PricingTable;
 use anyhow::Result;
@@ -24,12 +27,6 @@ use walkdir::WalkDir;
 const MAX_OPEN_REQUESTS: usize = 32;
 /// Replies whose blocks may still be arriving in a later scan.
 const MAX_OPEN_REPLIES: usize = 8;
-/// Faster than any model streams: the network held the reply back and delivered it in one burst,
-/// so the recorded first token is not the real one.
-const BURST_TOK_S: u64 = 1000;
-/// Logs scanned before speed support are re-read newest first, at most this long per scan, so years
-/// of history fill in over the next scans without holding the ledger locked.
-const BACKFILL_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SentRequest {
@@ -48,15 +45,7 @@ struct ReplyTiming {
 impl ReplyTiming {
     /// (e2e, Some((stream, ttft))) in ms; the pair only when the first token time is trustworthy.
     fn durations(&self, output_tokens: u64) -> (u64, Option<(u64, u64)>) {
-        let Some(sent) = self.sent_ms.filter(|s| *s < self.last_token_ms) else {
-            return (0, None);
-        };
-        let paired = self
-            .first_token_ms
-            .filter(|first| *first >= sent && *first < self.last_token_ms)
-            .map(|first| ((self.last_token_ms - first) as u64, (first - sent) as u64))
-            .filter(|(stream, _)| output_tokens * 1000 <= stream * BURST_TOK_S);
-        ((self.last_token_ms - sent) as u64, paired)
+        reply_durations(self.sent_ms, self.first_token_ms, self.last_token_ms, output_tokens)
     }
 }
 
