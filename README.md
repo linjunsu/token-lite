@@ -64,7 +64,7 @@
 
 ### 1. 原生 Win11 任务栏 & 三边贴边弧形小条
 
-两种桌面常驻形态可独立开关：任务栏小条支持在桌面底部直接按住拖动、右键速切版式；贴边弧形条支持左、右、顶部三边实时变向吸附，悬停即可查看 7 天与 5 小时双窗口余量。
+两种桌面常驻形态可独立开关：任务栏小条支持在桌面底部直接按住拖动、右键速切版式；贴边弧形条支持左、右、顶部三边实时变向吸附；两者都能直接拖到另一块屏幕并记住位置，悬停即可查看 7 天与 5 小时双窗口余量。
 
 <div align="center">
   <img src="docs/images/feature-widgets.png" alt="Win11 原生任务栏与三边贴边弧形小条" width="100%" />
@@ -88,7 +88,15 @@
 
 ### 4. 三家官方剩余额度与重置倒计时
 
-后台每 60 秒静默刷新 Claude、Codex 与 Antigravity 的官方接口或本地 CLI 额度，展示各周期窗口余量与精确重置倒计时。
+后台每 60 秒静默刷新 Codex 与 Antigravity 的官方接口或本地 CLI 额度，展示各周期窗口余量与精确重置倒计时。Claude 的额度接口有限流，每 3 分钟查一次；被限流时自动拉长间隔，并保留上次查到的额度。
+
+> **让 Claude 额度实时更新（可选）**：Claude Code 每次回复都会把额度交给[状态栏脚本](https://code.claude.com/docs/en/statusline)。在你的脚本里把它存下来，Token Lite 就直接读这份，基本不再请求接口：
+>
+> ```js
+> // data 是状态栏脚本从 stdin 读到的 JSON
+> if (data.rate_limits) fs.writeFileSync(path.join(os.homedir(), '.claude', 'token-lite-rate-limits.json'),
+>   JSON.stringify({ at: Date.now(), rate_limits: data.rate_limits }));
+> ```
 
 <div align="center">
   <img src="docs/images/feature-limits.png" alt="三家官方剩余额度详情" width="100%" />
@@ -100,8 +108,8 @@
 
 | 工具 | 本地数据来源（严格只读） | 主 / 子会话归并 | 缓存命中率 | 纯吐字速度（扣首字） | 官方剩余额度 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Claude Code** | `~/.claude/projects/**/*.jsonl` | ✅ | ✅ | 标注无单次计时 | ✅ OAuth 官方接口 |
-| **Codex** | `~/.codex/sessions/**/*.jsonl` | ✅ | ✅ | 标注无单次计时 | ✅ 官方接口 + 本地快照回退 |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | ✅ | ✅ | ✅ 首块计时配对（2.1.300+） | ✅ OAuth 官方接口 |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` | ✅ | ✅ | ✅ 思考 / 正文段计时配对 | ✅ 官方接口 + 本地快照回退 |
 | **Antigravity** | `~/.gemini/antigravity*/conversations/*.db` | ✅ | ✅ | ✅ 精确流式配对 | ✅ 本地 `agy usage --json` |
 | **DSH** *(DeepSeek Harness)* | `~/.dsh/sessions/**/*.zst` | ✅ | ✅ | ✅ 精确流式配对 | — |
 | **ZCode** | `~/.zcode/` 本地会话库 | ✅ | ✅ | ✅ 精确流式配对 | — |
@@ -110,7 +118,7 @@
 
 ## 速度与额度口径
 
-1. **纯吐字速度**：仅纳入同时记录了首字耗时（TTFT）与流式生成耗时的调用，严格按 `Σ 流式输出 Token ÷ Σ 纯流式耗时` 计算，不与缺首字耗时的样本混算。
+1. **纯吐字速度**：仅纳入同时记录了首字耗时（TTFT）与流式生成耗时的调用，严格按 `Σ 流式输出 Token ÷ Σ 纯流式耗时` 计算，不与缺首字耗时的样本混算。Claude Code 用日志里首个思考 / 工具块自带的流式时长反推首字时刻；直接以正文开头的回复没有这个时长，只计入「含首字」速度。Codex 取首个思考 / 正文段的开始时刻到该次用量记录写下的时刻，工具执行时间不算在内；一开头就调工具的回复没有可靠的开始时刻，同样只计入「含首字」速度。
 2. **缓存命中率**：统一按 `缓存读取 ÷ (新输入 + 缓存读取 + 缓存写入)` 计算，概览页、主会话与展开子会话口径完全一致。
 3. **额度显示口径**：Antigravity、Claude 等平台同时存在 **7 天周额度**与 **5 小时窗口**。任务栏小条与边缘条默认固定展示 **7 天周额度**（避免短期 5 小时窗口波动与重置导致读数来回跳变），也可在「任务栏」页随时切换为「5 小时窗口」或「最紧窗口」。
 

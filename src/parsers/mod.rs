@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ClientScanStats {
@@ -93,6 +93,31 @@ pub fn slice_sha256(path: &Path, offset: u64, len: usize) -> Option<String> {
     Some(sha256_prefix(&buf))
 }
 
+/// Faster than any model streams: the network held the reply back and delivered it in one burst,
+/// so the recorded first token is not the real one.
+const BURST_TOK_S: u64 = 1000;
+
+/// Logs scanned before speed support are re-read newest first, at most this long per scan, so years
+/// of history fill in over the next scans without holding the ledger locked.
+pub const BACKFILL_BUDGET: Duration = Duration::from_secs(2);
+
+/// (e2e, Some((stream, ttft))) in ms of one reply; the pair only when its first token time is trustworthy.
+pub fn reply_durations(
+    sent_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    last_token_ms: i64,
+    output_tokens: u64,
+) -> (u64, Option<(u64, u64)>) {
+    let Some(sent) = sent_ms.filter(|s| *s < last_token_ms) else {
+        return (0, None);
+    };
+    let paired = first_token_ms
+        .filter(|first| *first >= sent && *first < last_token_ms)
+        .map(|first| ((last_token_ms - first) as u64, (first - sent) as u64))
+        .filter(|(stream, _)| output_tokens * 1000 <= stream * BURST_TOK_S);
+    ((last_token_ms - sent) as u64, paired)
+}
+
 pub fn parse_ts_ms(val: &serde_json::Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
         if n > 20_000_000_000 {
@@ -160,10 +185,7 @@ pub fn db_wal_fingerprint(db_path: &Path) -> Option<(u64, i64, String)> {
 }
 
 pub fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 pub fn save_file_cursor(

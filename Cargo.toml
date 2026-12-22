@@ -1,6 +1,6 @@
 [package]
 name = "token-lite"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Lightweight local-first AI token usage & quota desktop monitor for Windows and macOS"
 license-file = "LICENSE"
@@ -19,6 +19,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 sha2 = "0.10"
 hex = "0.4"
 walkdir = "2"
+memchr = "2"
 ureq = { version = "2", features = ["json"] }
 ruzstd = "0.9.1"
 tray-icon = "0.19"

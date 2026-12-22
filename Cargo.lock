@@ -2576,12 +2576,13 @@ dependencies = [
 
 [[package]]
 name = "token-lite"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
  "hex",
  "image",
+ "memchr",
  "rusqlite",
  "ruzstd",
  "serde",

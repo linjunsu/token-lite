@@ -613,6 +613,53 @@ pub fn insert_call_ignore(conn: &Connection, r: &CallRecord) -> Result<()> {
     Ok(())
 }
 
+/// Stores a call as read from an append-only log, correcting whatever an older version stored for it.
+pub fn upsert_call(conn: &Connection, r: &CallRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO calls (
+           call_key, client, session_id, day, ts_ms, model,
+           input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+           cost_usd, e2e_duration_ms, e2e_output_tokens, stream_duration_ms, stream_output_tokens,
+           ttft_ms, has_stream_timing
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+         ON CONFLICT(call_key) DO UPDATE SET
+           input_tokens = excluded.input_tokens,
+           output_tokens = excluded.output_tokens,
+           reasoning_tokens = excluded.reasoning_tokens,
+           cache_read_tokens = excluded.cache_read_tokens,
+           cache_write_tokens = excluded.cache_write_tokens,
+           cost_usd = excluded.cost_usd,
+           model = excluded.model,
+           e2e_duration_ms = excluded.e2e_duration_ms,
+           e2e_output_tokens = excluded.e2e_output_tokens,
+           stream_duration_ms = excluded.stream_duration_ms,
+           stream_output_tokens = excluded.stream_output_tokens,
+           ttft_ms = excluded.ttft_ms,
+           has_stream_timing = excluded.has_stream_timing",
+        params![
+            r.call_key,
+            r.client,
+            r.session_id,
+            r.day,
+            r.ts_ms,
+            r.model,
+            r.input_tokens as i64,
+            r.output_tokens as i64,
+            r.reasoning_tokens as i64,
+            r.cache_read_tokens as i64,
+            r.cache_write_tokens as i64,
+            r.cost_usd,
+            r.e2e_duration_ms as i64,
+            r.e2e_output_tokens as i64,
+            r.stream_duration_ms as i64,
+            r.stream_output_tokens as i64,
+            r.ttft_ms as i64,
+            i64::from(r.has_stream_timing)
+        ],
+    )?;
+    Ok(())
+}
+
 /// Streaming-safe upsert: keeps the row with larger output_tokens (or total_tokens) for the same call_key.
 pub fn upsert_call_max(conn: &Connection, r: &CallRecord) -> Result<()> {
     conn.execute(

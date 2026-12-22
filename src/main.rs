@@ -90,12 +90,20 @@ mod win_dock {
     use tao::platform::windows::WindowExtWindows;
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
     pub struct Rect {
         pub left: i32,
         pub top: i32,
         pub right: i32,
         pub bottom: i32,
+    }
+
+    /// One display: its device name (`\\.\DISPLAY2`), usable area in physical px and DPI scale.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct Screen {
+        pub name: String,
+        pub work: Rect,
+        pub scale: f64,
     }
 
     #[repr(C)]
@@ -106,11 +114,20 @@ mod win_dock {
     }
 
     #[repr(C)]
-    struct MonitorInfo {
+    #[derive(Default)]
+    struct MonitorInfoEx {
         cb_size: u32,
         rc_monitor: Rect,
         rc_work: Rect,
         dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    type MonitorEnumProc = unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32;
+
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(hmon: isize, kind: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -136,7 +153,10 @@ mod win_dock {
             flags: u32,
         ) -> i32;
         fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
-        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfo) -> i32;
+        fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
+        fn EnumDisplayMonitors(hdc: isize, clip: *const Rect, f: MonitorEnumProc, data: isize)
+            -> i32;
+        fn GetMonitorInfoW(hmon: isize, info: *mut MonitorInfoEx) -> i32;
         fn GetCursorPos(pt: *mut Point) -> i32;
         fn GetAsyncKeyState(vkey: i32) -> i16;
     }
@@ -145,8 +165,10 @@ mod win_dock {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_NOSIZE: u32 = 0x0001;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const VK_LBUTTON: i32 = 0x01;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
@@ -154,24 +176,74 @@ mod win_dock {
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
-    fn work_area_for_hwnd(hwnd: isize) -> Rect {
+    fn screen_info(hmon: isize) -> Screen {
+        let mut info = MonitorInfoEx {
+            cb_size: std::mem::size_of::<MonitorInfoEx>() as u32,
+            ..Default::default()
+        };
+        let (mut dpi, mut dpi_y) = (96u32, 96u32);
         unsafe {
-            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut info = MonitorInfo {
-                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                rc_monitor: Rect::default(),
-                rc_work: Rect::default(),
-                dw_flags: 0,
-            };
-            if hmon != 0 && GetMonitorInfoW(hmon, &mut info) != 0 {
-                return info.rc_work;
+            if hmon == 0 || GetMonitorInfoW(hmon, &mut info) == 0 {
+                info.rc_work = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                };
             }
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
         }
-        Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
+        let len = info.sz_device.iter().position(|c| *c == 0).unwrap_or(32);
+        Screen {
+            name: String::from_utf16_lossy(&info.sz_device[..len]),
+            work: info.rc_work,
+            scale: dpi.max(96) as f64 / 96.0,
+        }
+    }
+
+    fn screen_at(pt: Point) -> Screen {
+        screen_info(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    pub fn screen_of_window(hwnd: isize) -> Screen {
+        screen_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    pub fn screen_name_at(x: i32, y: i32) -> String {
+        screen_at(Point { x, y }).name
+    }
+
+    /// Every connected display; comparing two results tells whether the desktop layout changed.
+    pub fn screens() -> Vec<Screen> {
+        unsafe extern "system" fn collect(hmon: isize, _: isize, _: *mut Rect, out: isize) -> i32 {
+            (*(out as *mut Vec<Screen>)).push(screen_info(hmon));
+            1
+        }
+        let mut out: Vec<Screen> = Vec::new();
+        let data = &mut out as *mut Vec<Screen> as isize;
+        unsafe {
+            let _ = EnumDisplayMonitors(0, std::ptr::null(), collect, data);
+        }
+        out
+    }
+
+    /// Moves and sizes the window. Entering a display with another DPI makes the window library
+    /// rescale it mid-move, so repeat until the requested rectangle sticks.
+    fn set_rect(hwnd: isize, (x, y, w, h): (i32, i32, i32, i32), flags: u32) {
+        let want = Rect {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        for _ in 0..3 {
+            let mut got = Rect::default();
+            unsafe {
+                let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | flags);
+                if GetWindowRect(hwnd, &mut got) == 0 || got == want {
+                    return;
+                }
+            }
         }
     }
 
@@ -230,9 +302,18 @@ mod win_dock {
         }
     }
 
-    pub fn place_initial(window: &tao::window::Window, db_path: &Path, scale: f64) -> &'static str {
-        let hwnd = window.hwnd();
-        let work = work_area_for_hwnd(hwnd);
+    /// Puts the dock back where it was last dropped. While that display is unplugged it stays on the
+    /// main one, without forgetting its home. Does not change whether the dock is shown.
+    pub fn place_saved(window: &tao::window::Window, db_path: &Path) -> &'static str {
+        let saved = db::open_db(db_path)
+            .ok()
+            .and_then(|conn| db::get_meta(&conn, "dock_screen"));
+        let Screen { work, scale, .. } = screens()
+            .into_iter()
+            .find(|s| Some(&s.name) == saved.as_ref())
+            .unwrap_or_else(|| {
+                screen_info(unsafe { MonitorFromPoint(Point::default(), MONITOR_DEFAULTTOPRIMARY) })
+            });
         let side = load_saved_side(db_path);
         let ratio = db::open_db(db_path)
             .ok()
@@ -267,17 +348,7 @@ mod win_dock {
                 .clamp(min_y as f64, max_y as f64) as i32;
             (tx, ty)
         };
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                phys_w,
-                phys_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        set_rect(window.hwnd(), (x, y, phys_w, phys_h), 0);
         side
     }
 
@@ -304,8 +375,7 @@ mod win_dock {
                 return "right";
             }
         }
-        let work = work_area_for_hwnd(hwnd);
-        let scale = window.scale_factor();
+        let Screen { name, work, scale } = screen_of_window(hwnd);
         let pad = (10.0 * scale).round() as i32;
         let center_x = (rect.left + rect.right) / 2;
         let center_y = (rect.top + rect.bottom) / 2;
@@ -343,18 +413,9 @@ mod win_dock {
             (tx, ty, ((ty - min_y) as f64 / span).clamp(0.0, 1.0))
         };
 
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                target_x,
-                target_y,
-                target_w,
-                target_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        set_rect(hwnd, (target_x, target_y, target_w, target_h), SWP_SHOWWINDOW);
         if let Ok(conn) = db::open_db(db_path) {
+            let _ = db::set_meta(&conn, "dock_screen", &name);
             let _ = db::set_meta(&conn, "dock_side", side);
             let _ = db::set_meta(&conn, "dock_pos_ratio", &format!("{ratio:.4}"));
         }
@@ -405,8 +466,8 @@ mod win_dock {
             }
         };
 
-        let work = work_area_for_hwnd(hwnd);
-        let scale = window.scale_factor();
+        // The display under the cursor, not the one the dock is on: otherwise it can never leave.
+        let Screen { work, scale, .. } = screen_at(pt);
         let side_zone = (150.0 * scale).round() as i32;
         let top_zone = (130.0 * scale).round() as i32;
 
@@ -441,17 +502,7 @@ mod win_dock {
         let target_y = raw_y.clamp(work.top, (work.bottom - target_h).max(work.top));
         drag.last_mode = mode;
 
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                target_x,
-                target_y,
-                target_w,
-                target_h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
+        set_rect(hwnd, (target_x, target_y, target_w, target_h), SWP_SHOWWINDOW);
         Some(mode)
     }
 }
@@ -862,17 +913,14 @@ impl AppState {
         true
     }
 
-    fn trigger_limits_refresh(self: &Arc<Self>) -> bool {
+    fn trigger_limits_refresh(self: &Arc<Self>, manual: bool) -> bool {
         if self.limits_refreshing.swap(true, Ordering::SeqCst) {
             return false;
         }
         let st = self.clone();
         std::thread::spawn(move || {
-            let items = limits::fetch_all();
             if let Ok(conn) = st.open_conn() {
-                for lim in &items {
-                    let _ = db::save_limits(&conn, lim);
-                }
+                limits::refresh(&conn, manual);
             }
             st.limits_refreshing.store(false, Ordering::SeqCst);
             (st.notify_taskbar_data)();
@@ -1155,7 +1203,7 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             }))
         }
         ("POST", "/api/limits/refresh") => {
-            let started = st.trigger_limits_refresh();
+            let started = st.trigger_limits_refresh(true);
             server::Response::json(&json!({
                 "started": started,
                 "refreshing": st.limits_refreshing.load(Ordering::SeqCst),
@@ -1350,10 +1398,7 @@ fn main() {
 
     if args.fetch_limits {
         let conn = db::open_db(&db_path).expect("无法打开本地数据库");
-        let items = limits::fetch_all();
-        for lim in &items {
-            let _ = db::save_limits(&conn, lim);
-        }
+        let items = limits::refresh(&conn, true);
         write_json_output(args.out_path.as_deref(), &json!({ "limits": items }));
         return;
     }
@@ -1402,7 +1447,7 @@ fn main() {
         });
         if !args.no_scan {
             st.trigger_scan();
-            st.trigger_limits_refresh();
+            st.trigger_limits_refresh(false);
         }
         let h_st = st.clone();
         let handler = Arc::new(move |req: &server::Request| handle_request(&h_st, req));
@@ -1498,7 +1543,7 @@ fn main() {
     // Initial scan & quota fetch (non-blocking)
     if !args.no_scan {
         state.trigger_scan();
-        state.trigger_limits_refresh();
+        state.trigger_limits_refresh(false);
     }
 
     // Periodic incremental scan every 60s
@@ -1508,14 +1553,14 @@ fn main() {
         scan_loop_state.trigger_scan();
     });
 
-    // Periodic quota refresh every 60s (fast enough to feel live without tripping OAuth 429 limits)
+    // Periodic quota refresh every 60s; limits::refresh decides when Claude's rate-limited endpoint is due
     let lim_loop_state = state.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
-        lim_loop_state.trigger_limits_refresh();
+        lim_loop_state.trigger_limits_refresh(false);
     });
 
-    // Lightweight taskbar anchor/explorer-restart sync every 15s (no redraw when unchanged)
+    // Lightweight sync every 15s: taskbar anchor, Explorer restarts, displays plugged in or out
     let p_tb_sync = proxy.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(15));
@@ -1567,10 +1612,6 @@ fn main() {
     // Flush curved 3-edge dock tab (left/right vertical 54x206, top horizontal notch 224x42; zero blur/animations)
     let init_side = dock_common::load_saved_side(&state.db_path);
     let (dock_w, dock_h) = dock_common::logical_size_for_side(init_side);
-    let scale = event_loop
-        .primary_monitor()
-        .map(|m| m.scale_factor())
-        .unwrap_or(1.0);
     let mut dock_wb = WindowBuilder::new()
         .with_title("")
         .with_inner_size(LogicalSize::new(dock_w, dock_h))
@@ -1593,7 +1634,7 @@ fn main() {
     #[cfg(windows)]
     {
         win_dock::apply_transparent_frame(&dock_window);
-        let placed = win_dock::place_initial(&dock_window, &state.db_path, scale);
+        let placed = win_dock::place_saved(&dock_window, &state.db_path);
         *state.dock_side.lock().unwrap() = placed;
         if !init_dock_visible {
             dock_window.set_visible(false);
@@ -1601,7 +1642,6 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        let _ = scale;
         let placed = mac_dock::place_initial(&dock_window, &state.db_path);
         *state.dock_side.lock().unwrap() = placed;
         if !init_dock_visible {
@@ -1692,7 +1732,7 @@ fn main() {
         }
     };
 
-    // Native Windows 11 taskbar widget embedded inside Shell_TrayWnd (0% idle CPU, zero WebView2 overhead)
+    // Native Windows 11 taskbar strip embedded inside a display's taskbar (0% idle CPU, zero WebView2 overhead)
     #[cfg(windows)]
     let mut taskbar_widget = {
         let init_metrics = state
@@ -1721,7 +1761,7 @@ fn main() {
                 }),
                 on_refresh: Arc::new(move || {
                     cb_ref.trigger_scan();
-                    cb_ref.trigger_limits_refresh();
+                    cb_ref.trigger_limits_refresh(true);
                 }),
                 on_toggle_dock: Arc::new(move || {
                     let _ = cb_dock.send_event(UserEvent::ToggleDock);
@@ -1779,6 +1819,8 @@ fn main() {
     let ev_state = state.clone();
     let mut last_maximized = main_window.is_maximized();
     let mut drag_state = dock_common::DragState::default();
+    #[cfg(windows)]
+    let mut known_screens = win_dock::screens();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep = (&main_webview, &dock_webview, &web_ctx, &dock_ctx);
@@ -2001,8 +2043,16 @@ fn main() {
             }
             Event::UserEvent(UserEvent::SyncTaskbarPos) => {
                 #[cfg(windows)]
-                if let Some(ref mut tb) = taskbar_widget {
-                    tb.sync_position();
+                {
+                    if let Some(ref mut tb) = taskbar_widget {
+                        tb.sync_position();
+                    }
+                    let now = win_dock::screens();
+                    if now != known_screens && !drag_state.active {
+                        known_screens = now;
+                        let side = win_dock::place_saved(&dock_window, &ev_state.db_path);
+                        *ev_state.dock_side.lock().unwrap() = side;
+                    }
                 }
             }
             Event::UserEvent(UserEvent::ToggleTaskbar) => {
@@ -2045,7 +2095,7 @@ fn main() {
                 }
                 "refresh" => {
                     ev_state.trigger_scan();
-                    ev_state.trigger_limits_refresh();
+                    ev_state.trigger_limits_refresh(true);
                 }
                 "check_update" => {
                     show_main();
