@@ -796,9 +796,6 @@
     document.querySelectorAll('#tbStyleTabs .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-style') === cfg.style);
     });
-    document.querySelectorAll('#tbScreenTabs .seg-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.getAttribute('data-screens') === cfg.screens);
-    });
     document.querySelectorAll('#tbAnchorTabs .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.getAttribute('data-anchor') === cfg.anchor);
     });
@@ -1139,13 +1136,10 @@
   document.querySelectorAll('#tbStyleTabs .seg-btn').forEach(btn => {
     btn.addEventListener('click', () => saveTaskbarConfig({ style: btn.getAttribute('data-style') }));
   });
-  document.querySelectorAll('#tbScreenTabs .seg-btn').forEach(btn => {
-    btn.addEventListener('click', () => saveTaskbarConfig({ screens: btn.getAttribute('data-screens') }));
-  });
   document.querySelectorAll('#tbAnchorTabs .seg-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const anchor = btn.getAttribute('data-anchor');
-      saveTaskbarConfig(anchor === 'custom' ? { anchor } : { anchor, offset_x: 0, custom_x: null, secondary_x: null });
+      saveTaskbarConfig(anchor === 'custom' ? { anchor } : { anchor, offset_x: 0, custom_x: null });
     });
   });
   let offsetTimer = null;
@@ -1155,7 +1149,7 @@
     clearTimeout(offsetTimer);
     offsetTimer = setTimeout(() => saveTaskbarConfig({ offset_x: val }), 60);
   });
-  el('tbResetPosBtn').addEventListener('click', () => saveTaskbarConfig({ anchor: 'right', offset_x: 0, custom_x: null, secondary_x: null }));
+  el('tbResetPosBtn').addEventListener('click', () => saveTaskbarConfig({ anchor: 'right', offset_x: 0, custom_x: null }));
   document.querySelectorAll('#tbThemeChips .tb-theme-btn').forEach(btn => {
     btn.addEventListener('click', () => saveTaskbarConfig({ theme: btn.getAttribute('data-theme') }));
   });

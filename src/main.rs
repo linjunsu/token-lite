@@ -205,8 +205,12 @@ mod win_dock {
         screen_info(unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) })
     }
 
-    fn screen_of_window(hwnd: isize) -> Screen {
+    pub fn screen_of_window(hwnd: isize) -> Screen {
         screen_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    pub fn screen_name_at(x: i32, y: i32) -> String {
+        screen_at(Point { x, y }).name
     }
 
     /// Every connected display; comparing two results tells whether the desktop layout changed.
@@ -1728,7 +1732,7 @@ fn main() {
         }
     };
 
-    // Native Windows 11 taskbar strips embedded inside each display's taskbar (0% idle CPU, zero WebView2 overhead)
+    // Native Windows 11 taskbar strip embedded inside a display's taskbar (0% idle CPU, zero WebView2 overhead)
     #[cfg(windows)]
     let mut taskbar_widget = {
         let init_metrics = state
@@ -2028,11 +2032,6 @@ fn main() {
             }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {
-                // One strip was dragged or switched style: bring the strips on other displays along.
-                if let Some(ref mut tb) = taskbar_widget {
-                    let cfg = ev_state.taskbar_config.lock().unwrap().clone();
-                    tb.apply_config(cfg);
-                }
                 let _ = main_webview.evaluate_script(
                     "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
                 );

@@ -1,5 +1,5 @@
-//! Native Windows 11 taskbar monitor widget embedded directly inside `Shell_TrayWnd` and, per the
-//! `screens` setting, the `Shell_SecondaryTrayWnd` of every other display (one strip per taskbar).
+//! Native Windows 11 taskbar monitor widget embedded directly inside a taskbar: one strip, which can
+//! be dragged from the main taskbar (`Shell_TrayWnd`) onto another display's (`Shell_SecondaryTrayWnd`).
 //! Supports customizable items, ring vs 2-row compact telemetry layout, anchor/offset/drag positioning,
 //! and preset/custom colors. Zero extra WebView2 process, 0% idle CPU.
 
@@ -19,9 +19,8 @@ pub struct TaskbarConfig {
     pub anchor: String, // "right" | "left" | "custom"
     pub offset_x: i32,  // logical px horizontal fine adjustment
     pub custom_x: Option<i32>,
-    pub screens: String, // "primary" | "secondary" | "all"
-    /// Where the strip was dragged to on a secondary taskbar (physical px); None mirrors the main one.
-    pub secondary_x: Option<i32>,
+    /// Display whose taskbar the strip was dropped on; None = the main one.
+    pub screen: Option<String>,
     pub theme: String, // "brand" | "neon" | "mono" | "warm" | "custom"
     pub text_color: String,
     pub accent_color: String,
@@ -43,8 +42,7 @@ impl Default for TaskbarConfig {
             anchor: "right".to_string(),
             offset_x: 0,
             custom_x: None,
-            screens: "primary".to_string(),
-            secondary_x: None,
+            screen: None,
             theme: "brand".to_string(),
             text_color: "#EEF2F8".to_string(),
             accent_color: "#7EA5FF".to_string(),
@@ -61,9 +59,6 @@ impl TaskbarConfig {
         }
         if self.anchor != "right" && self.anchor != "left" && self.anchor != "custom" {
             self.anchor = "right".to_string();
-        }
-        if !matches!(self.screens.as_str(), "primary" | "secondary" | "all") {
-            self.screens = "primary".to_string();
         }
         if !matches!(
             self.theme.as_str(),
@@ -150,16 +145,6 @@ impl TaskbarConfig {
                 self.custom_x = Some(n as i32);
             }
         }
-        if let Some(v) = obj.get("screens").and_then(|x| x.as_str()) {
-            self.screens = v.to_string();
-        }
-        if let Some(v) = obj.get("secondary_x") {
-            if v.is_null() {
-                self.secondary_x = None;
-            } else if let Some(n) = v.as_i64() {
-                self.secondary_x = Some(n as i32);
-            }
-        }
         if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
             self.theme = v.to_string();
         }
@@ -179,47 +164,37 @@ impl TaskbarConfig {
     }
 }
 
-/// Taskbars that should carry a strip. Without a second taskbar the main one always does, so
-/// unplugging a display never makes the strip disappear.
+/// A taskbar and the display it is on.
 #[cfg(any(windows, test))]
-fn pick_trays(screens: &str, primary: Option<isize>, secondary: &[isize]) -> Vec<isize> {
-    match screens {
-        "secondary" if !secondary.is_empty() => secondary.to_vec(),
-        "all" => primary.into_iter().chain(secondary.iter().copied()).collect(),
-        _ => primary.into_iter().collect(),
-    }
+#[derive(Debug, Clone, PartialEq)]
+struct Tray {
+    hwnd: isize,
+    screen: String,
 }
 
-/// One taskbar in physical px; `free_right` is where its tray / clock begins.
+/// The taskbar the strip belongs on (`trays` lists the main one first), and whether that is only a
+/// stand-in because the display it was dropped on is unplugged.
 #[cfg(any(windows, test))]
-struct TrayGeom {
-    is_primary: bool,
-    free_right: i32,
-    scale: f64,
-    primary_scale: f64,
+fn home_tray<'a>(trays: &'a [Tray], saved: Option<&str>) -> Option<(&'a Tray, bool)> {
+    let home = trays.iter().find(|t| Some(t.screen.as_str()) == saved);
+    home.map(|t| (t, false))
+        .or_else(|| trays.first().map(|t| (t, saved.is_some())))
 }
 
-/// (x, min_x, max_x) of a strip `w` px wide.
+/// (x, min_x, max_x) in physical px of a strip `w` wide on a taskbar whose tray / clock begins at
+/// `free_right`. A stand-in taskbar gets the default spot: the saved one was meant for another display.
 #[cfg(any(windows, test))]
-fn strip_x(cfg: &TaskbarConfig, g: &TrayGeom, w: i32) -> (i32, i32, i32) {
-    let pad = (10.0 * g.scale).round() as i32;
+fn strip_x(cfg: &TaskbarConfig, free_right: i32, scale: f64, w: i32, stand_in: bool) -> (i32, i32, i32) {
+    let pad = (10.0 * scale).round() as i32;
     let min_x = pad;
-    let max_x = (g.free_right - w - pad).max(min_x);
-    let offset_px = (cfg.offset_x as f64 * g.scale).round() as i32;
-    let x = match cfg.secondary_x.filter(|_| !g.is_primary) {
-        Some(dragged) => dragged,
-        None => {
-            let base = match cfg.anchor.as_str() {
-                // Place cleanly on the left taskbar area (default near x=160 logical if room)
-                "left" => (160.0 * g.scale).round() as i32,
-                "custom" if g.is_primary => cfg.custom_x.unwrap_or(max_x),
-                "custom" => cfg.custom_x.map_or(max_x, |x| {
-                    (x as f64 / g.primary_scale * g.scale).round() as i32
-                }),
-                _ => max_x,
-            };
-            base + offset_px
-        }
+    let max_x = (free_right - w - pad).max(min_x);
+    let offset_px = (cfg.offset_x as f64 * scale).round() as i32;
+    let x = match cfg.anchor.as_str() {
+        _ if stand_in => max_x,
+        // Place cleanly on the left taskbar area (default near x=160 logical if room)
+        "left" => (160.0 * scale).round() as i32 + offset_px,
+        "custom" => cfg.custom_x.unwrap_or(max_x) + offset_px,
+        _ => max_x + offset_px,
     };
     (x.clamp(min_x, max_x), min_x, max_x)
 }
@@ -360,12 +335,14 @@ pub fn format_menubar_title(
 
 #[cfg(windows)]
 mod imp {
-    use super::{pick_trays, strip_x, TaskbarConfig, TrayGeom};
+    use super::{home_tray, strip_x, TaskbarConfig, Tray};
     use crate::db::{self, TraySummary};
+    use crate::win_dock;
     use image::imageops::FilterType;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     const BRAND_CLAUDE_PNG: &[u8] = include_bytes!("../assets/brand_claude.png");
@@ -675,7 +652,6 @@ mod imp {
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_CHILD: u32 = 0x4000_0000;
-    const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
@@ -983,44 +959,44 @@ mod imp {
         pub on_config_changed: Arc<dyn Fn(TaskbarConfig) + Send + Sync>,
     }
 
-    /// Clock area of a secondary taskbar, which has no `TrayNotifyWnd` to measure (logical px).
+    /// Clock area of another display's taskbar, which has no `TrayNotifyWnd` to measure (logical px).
     const SECONDARY_CLOCK_W: f64 = 130.0;
 
-    fn primary_tray() -> Option<isize> {
-        let cls = wide("Shell_TrayWnd");
-        Some(unsafe { FindWindowW(cls.as_ptr(), null()) }).filter(|h| *h != 0)
-    }
+    /// Set while a call below re-enters `wnd_proc` or the event loop (popup menu, changing taskbar):
+    /// nested code must neither move the strip nor take a lost capture for the end of a drag.
+    static BUSY: AtomicBool = AtomicBool::new(false);
 
-    fn secondary_trays() -> Vec<isize> {
-        let cls = wide("Shell_SecondaryTrayWnd");
-        let next = |after: isize| {
-            Some(unsafe { FindWindowExW(0, after, cls.as_ptr(), null()) }).filter(|h| *h != 0)
-        };
-        std::iter::successors(next(0), |h| next(*h)).collect()
-    }
-
-    fn tray_scale(tray: isize) -> f64 {
-        let dpi = unsafe { GetDpiForWindow(tray) };
-        if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 }
+    /// Every taskbar, main one first. Empty while Explorer restarts.
+    fn trays() -> Vec<Tray> {
+        let main = wide("Shell_TrayWnd");
+        let other = wide("Shell_SecondaryTrayWnd");
+        let found = |h: isize| Some(h).filter(|h| *h != 0);
+        let next = |after: isize| found(unsafe { FindWindowExW(0, after, other.as_ptr(), null()) });
+        found(unsafe { FindWindowW(main.as_ptr(), null()) })
+            .into_iter()
+            .chain(std::iter::successors(next(0), |h| next(*h)))
+            .map(|hwnd| Tray {
+                hwnd,
+                screen: win_dock::screen_of_window(hwnd).name,
+            })
+            .collect()
     }
 
     struct InnerState {
         hwnd: isize,
         tray_hwnd: isize,
-        is_primary: bool,
-        /// Inside `TrackPopupMenu`, whose nested message loop must not free or move this strip.
-        menu_open: bool,
-        painted: bool,
+        stand_in: bool,
         db_path: PathBuf,
         usd_to_cny: f64,
-        callbacks: Arc<TaskbarCallbacks>,
+        callbacks: TaskbarCallbacks,
         config: TaskbarConfig,
         hovered: bool,
         tracking_mouse: bool,
         dragging: bool,
         drag_moved: bool,
         drag_start_cursor_x: i32,
-        drag_start_x: i32,
+        /// Where inside the strip it was grabbed (logical px, so it survives a change of DPI).
+        grab: f64,
         x: i32,
         w: i32,
         h: i32,
@@ -1128,11 +1104,16 @@ mod imp {
             }
         }
 
-        fn compute_bounds_and_x(&self) -> (i32, i32, i32) {
-            let mut tray_rc = Rect::default();
+        fn tray_rect(&self) -> Rect {
+            let mut rc = Rect::default();
             unsafe {
-                let _ = GetWindowRect(self.tray_hwnd, &mut tray_rc);
+                let _ = GetWindowRect(self.tray_hwnd, &mut rc);
             }
+            rc
+        }
+
+        fn compute_bounds_and_x(&self) -> (i32, i32, i32) {
+            let tray_rc = self.tray_rect();
             let tray_w = (tray_rc.right - tray_rc.left).max(800);
             let cls_notify = wide("TrayNotifyWnd");
             let notify_hwnd =
@@ -1141,46 +1122,98 @@ mod imp {
             let free_right = if notify_hwnd != 0 && unsafe { GetWindowRect(notify_hwnd, &mut nr) } != 0
             {
                 (nr.left - tray_rc.left).max(self.w + 16)
-            } else if self.is_primary {
-                tray_w - 300
             } else {
                 tray_w - (SECONDARY_CLOCK_W * self.scale).round() as i32
             };
-            let geom = TrayGeom {
-                is_primary: self.is_primary,
-                free_right,
-                scale: self.scale,
-                primary_scale: primary_tray().map_or(self.scale, tray_scale),
-            };
-            strip_x(&self.config, &geom, self.w)
+            strip_x(&self.config, free_right, self.scale, self.w, self.stand_in)
         }
 
-        fn layout_and_reposition(&mut self) {
-            let mut tray_rc = Rect::default();
-            unsafe {
-                let _ = GetWindowRect(self.tray_hwnd, &mut tray_rc);
+        /// Puts the strip into `tray` and takes on that taskbar's DPI and height.
+        fn attach(&mut self, tray: isize) {
+            self.tray_hwnd = tray;
+            if unsafe { GetParent(self.hwnd) } != tray {
+                BUSY.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = SetParent(self.hwnd, tray);
+                }
+                BUSY.store(false, Ordering::SeqCst);
             }
-            self.scale = tray_scale(self.tray_hwnd);
+            let tray_rc = self.tray_rect();
+            let dpi = unsafe { GetDpiForWindow(tray) };
+            self.scale = if dpi >= 96 { dpi as f64 / 96.0 } else { 1.0 };
             self.h = (tray_rc.bottom - tray_rc.top).clamp(32, 128);
             self.w = (self.compute_logical_width() * self.scale).round() as i32;
+        }
 
+        /// Returns whether the strip has a taskbar to live on.
+        fn layout_and_reposition(&mut self) -> bool {
+            let trays = trays();
+            let Some((tray, stand_in)) = home_tray(&trays, self.config.screen.as_deref()) else {
+                return false;
+            };
+            // Windows destroys the strip together with its taskbar (display unplugged, Explorer restart).
+            if unsafe { IsWindow(self.hwnd) } == 0 {
+                self.dragging = false;
+                self.hovered = false;
+                self.tracking_mouse = false;
+                if !self.create_window() {
+                    return false;
+                }
+            }
+            self.stand_in = stand_in;
+            self.attach(tray.hwnd);
             let (x, _, _) = self.compute_bounds_and_x();
             self.x = x;
 
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let flags = if self.config.enabled {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOP, self.x, 0, self.w, self.h, flags);
+            }
+            true
+        }
+
+        /// Follows the cursor along the taskbar of whichever display it is on.
+        fn drag_to(&mut self, pt: Point) {
+            if !self.drag_moved && (pt.x - self.drag_start_cursor_x).abs() <= 4 {
+                return;
+            }
+            self.drag_moved = true;
+            let screen = win_dock::screen_name_at(pt.x, pt.y);
+            let hop = trays()
+                .into_iter()
+                .find(|t| t.screen == screen && t.hwnd != self.tray_hwnd);
+            if let Some(tray) = &hop {
+                self.stand_in = false;
+                self.attach(tray.hwnd);
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            let (_, min_x, max_x) = self.compute_bounds_and_x();
+            let left = self.tray_rect().left + (self.grab * self.scale).round() as i32;
+            let next_x = (pt.x - left).clamp(min_x, max_x);
+            if next_x != self.x || hop.is_some() {
+                self.x = next_x;
+                unsafe {
+                    let _ =
+                        SetWindowPos(self.hwnd, HWND_TOP, self.x, 0, self.w, self.h, SWP_NOACTIVATE);
+                }
+            }
+            if hop.is_some() {
+                self.render();
             }
         }
 
         fn save_dragged_position(&mut self) {
-            if self.is_primary {
-                self.config.anchor = "custom".to_string();
-                self.config.offset_x = 0;
-                self.config.custom_x = Some(self.x);
-            } else {
-                self.config.secondary_x = Some(self.x);
-            }
+            self.config.anchor = "custom".to_string();
+            self.config.offset_x = 0;
+            self.config.custom_x = Some(self.x);
+            self.config.screen = Some(win_dock::screen_of_window(self.tray_hwnd).name);
+            self.stand_in = false;
             self.persist_config();
         }
 
@@ -1808,7 +1841,7 @@ mod imp {
                 let mut pt = Point::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = SetForegroundWindow(self.hwnd);
-                self.menu_open = true;
+                BUSY.store(true, Ordering::SeqCst);
                 let cmd = TrackPopupMenu(
                     menu,
                     TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -1818,7 +1851,7 @@ mod imp {
                     self.hwnd,
                     null(),
                 );
-                self.menu_open = false;
+                BUSY.store(false, Ordering::SeqCst);
                 let _ = PostMessageW(self.hwnd, WM_NULL, 0, 0);
                 let _ = DestroyMenu(menu);
 
@@ -1837,13 +1870,9 @@ mod imp {
                     }
                     CMD_TOGGLE_DOCK => (self.callbacks.on_toggle_dock)(),
                     CMD_RESET_POS => {
-                        if self.is_primary {
-                            self.config.anchor = "right".to_string();
-                            self.config.offset_x = 0;
-                            self.config.custom_x = None;
-                        } else {
-                            self.config.secondary_x = None;
-                        }
+                        self.config.anchor = "right".to_string();
+                        self.config.offset_x = 0;
+                        self.config.custom_x = None;
                         self.persist_config();
                         self.layout_and_reposition();
                         self.render();
@@ -1856,6 +1885,37 @@ mod imp {
                     _ => {}
                 }
             }
+        }
+    }
+
+    impl InnerState {
+        /// The window keeps a pointer to this state, which stays boxed inside `TaskbarWidget`.
+        fn create_window(&mut self) -> bool {
+            let cls_name = wide("TokenLiteTaskbarMonitor");
+            let wtitle = wide("Token Lite");
+            unsafe {
+                self.hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
+                    cls_name.as_ptr(),
+                    wtitle.as_ptr(),
+                    WS_POPUP | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    200,
+                    48,
+                    0,
+                    0,
+                    GetModuleHandleW(null()),
+                    null_mut(),
+                );
+                if self.hwnd == 0 {
+                    return false;
+                }
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_CHILD | WS_CLIPSIBLINGS) as isize);
+                let ptr: *mut Self = self;
+                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, ptr as isize);
+            }
+            true
         }
     }
 
@@ -1889,26 +1949,7 @@ mod imp {
                 if st.dragging {
                     let mut pt = Point::default();
                     let _ = GetCursorPos(&mut pt);
-                    let dx = pt.x - st.drag_start_cursor_x;
-                    if !st.drag_moved && dx.abs() > 4 {
-                        st.drag_moved = true;
-                    }
-                    if st.drag_moved {
-                        let (_, min_x, max_x) = st.compute_bounds_and_x();
-                        let next_x = (st.drag_start_x + dx).clamp(min_x, max_x);
-                        if next_x != st.x {
-                            st.x = next_x;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND_TOP,
-                                st.x,
-                                0,
-                                st.w,
-                                st.h,
-                                SWP_NOACTIVATE,
-                            );
-                        }
-                    }
+                    st.drag_to(pt);
                 }
                 0
             }
@@ -1926,7 +1967,7 @@ mod imp {
                 st.dragging = true;
                 st.drag_moved = false;
                 st.drag_start_cursor_x = pt.x;
-                st.drag_start_x = st.x;
+                st.grab = (pt.x - st.tray_rect().left - st.x) as f64 / st.scale;
                 let _ = SetCapture(hwnd);
                 0
             }
@@ -1946,7 +1987,8 @@ mod imp {
                 0
             }
             WM_CAPTURECHANGED => {
-                if st.dragging {
+                // Capturing again after a hop reports the strip itself as the new owner: still dragging.
+                if st.dragging && lparam != hwnd && !BUSY.load(Ordering::SeqCst) {
                     if st.drag_moved {
                         st.save_dragged_position();
                     }
@@ -1963,108 +2005,9 @@ mod imp {
         }
     }
 
-    /// The strip on one taskbar. Owns its window, which keeps a pointer to `state`: hence the box.
-    struct Strip {
-        state: Box<InnerState>,
-    }
-
-    impl Strip {
-        /// Creates the strip's window inside `tray_hwnd`; the caller lays it out and paints it.
-        fn open(
-            tray_hwnd: isize,
-            is_primary: bool,
-            db_path: &Path,
-            usd_to_cny: f64,
-            callbacks: Arc<TaskbarCallbacks>,
-            config: TaskbarConfig,
-            data: TaskbarMetrics,
-        ) -> Option<Self> {
-            unsafe {
-                let hinst = GetModuleHandleW(null());
-                let cls_name = wide("TokenLiteTaskbarMonitor");
-                let wtitle = wide("Token Lite");
-                let hwnd = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
-                    cls_name.as_ptr(),
-                    wtitle.as_ptr(),
-                    WS_POPUP | WS_CLIPSIBLINGS,
-                    0,
-                    0,
-                    200,
-                    48,
-                    0,
-                    0,
-                    hinst,
-                    null_mut(),
-                );
-                if hwnd == 0 {
-                    return None;
-                }
-                let child_style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, child_style as isize);
-                let _ = SetParent(hwnd, tray_hwnd);
-
-                let mut state = Box::new(InnerState {
-                    hwnd,
-                    tray_hwnd,
-                    is_primary,
-                    menu_open: false,
-                    painted: false,
-                    db_path: db_path.to_path_buf(),
-                    usd_to_cny,
-                    callbacks,
-                    config,
-                    hovered: false,
-                    tracking_mouse: false,
-                    dragging: false,
-                    drag_moved: false,
-                    drag_start_cursor_x: 0,
-                    drag_start_x: 0,
-                    x: 0,
-                    w: 200,
-                    h: 48,
-                    scale: 1.0,
-                    data,
-                    mask_size: 0,
-                    masks: [
-                        BrandMask::decode(BRAND_CLAUDE_PNG, 16),
-                        BrandMask::decode(BRAND_CODEX_PNG, 16),
-                        BrandMask::decode(BRAND_AG_PNG, 16),
-                    ],
-                });
-                let ptr: *mut InnerState = &mut *state;
-                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-                Some(Self { state })
-            }
-        }
-
-        /// Windows destroys the strip together with its taskbar (display unplugged, Explorer restart).
-        fn is_alive(&self) -> bool {
-            let hwnd = self.state.hwnd;
-            unsafe { IsWindow(hwnd) != 0 && GetParent(hwnd) == self.state.tray_hwnd }
-        }
-    }
-
-    impl Drop for Strip {
-        fn drop(&mut self) {
-            let hwnd = self.state.hwnd;
-            unsafe {
-                if IsWindow(hwnd) != 0 {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
-        }
-    }
-
     pub struct TaskbarWidget {
         gdip_token: usize,
-        db_path: PathBuf,
-        usd_to_cny: f64,
-        callbacks: Arc<TaskbarCallbacks>,
-        config: TaskbarConfig,
-        data: TaskbarMetrics,
-        strips: Vec<Strip>,
+        state: Box<InnerState>,
     }
 
     impl TaskbarWidget {
@@ -2075,8 +2018,8 @@ mod imp {
             initial_data: TaskbarMetrics,
             callbacks: TaskbarCallbacks,
         ) -> Option<Self> {
-            let mut token: usize = 0;
             unsafe {
+                let mut token: usize = 0;
                 let input = GdiplusStartupInput {
                     gdiplus_version: 1,
                     debug_event_callback: null(),
@@ -2087,6 +2030,7 @@ mod imp {
                     return None;
                 }
 
+                let hinst = GetModuleHandleW(null());
                 let cls_name = wide("TokenLiteTaskbarMonitor");
                 let wc = WndClassExW {
                     cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -2094,7 +2038,7 @@ mod imp {
                     lpfn_wnd_proc: wnd_proc,
                     cb_cls_extra: 0,
                     cb_wnd_extra: 0,
-                    h_instance: GetModuleHandleW(null()),
+                    h_instance: hinst,
                     h_icon: 0,
                     h_cursor: LoadCursorW(0, IDC_ARROW as *const u16),
                     hbr_background: 0,
@@ -2103,79 +2047,89 @@ mod imp {
                     h_icon_sm: 0,
                 };
                 let _ = RegisterClassExW(&wc);
+
+                let mut state = Box::new(InnerState {
+                    hwnd: 0,
+                    tray_hwnd: 0,
+                    stand_in: false,
+                    db_path: db_path.to_path_buf(),
+                    usd_to_cny,
+                    callbacks,
+                    config: initial_config.sanitized(),
+                    hovered: false,
+                    tracking_mouse: false,
+                    dragging: false,
+                    drag_moved: false,
+                    drag_start_cursor_x: 0,
+                    grab: 0.0,
+                    x: 0,
+                    w: 200,
+                    h: 48,
+                    scale: 1.0,
+                    data: initial_data,
+                    mask_size: 0,
+                    masks: [
+                        BrandMask::decode(BRAND_CLAUDE_PNG, 16),
+                        BrandMask::decode(BRAND_CODEX_PNG, 16),
+                        BrandMask::decode(BRAND_AG_PNG, 16),
+                    ],
+                });
+
+                if state.layout_and_reposition() {
+                    state.render();
+                }
+
+                Some(Self {
+                    gdip_token: token,
+                    state,
+                })
             }
-            let mut widget = Self {
-                gdip_token: token,
-                db_path: db_path.to_path_buf(),
-                usd_to_cny,
-                callbacks: Arc::new(callbacks),
-                config: initial_config.sanitized(),
-                data: initial_data,
-                strips: Vec::new(),
-            };
-            widget.refresh();
-            Some(widget)
         }
 
         pub fn apply_config(&mut self, cfg: TaskbarConfig) {
-            self.config = cfg.sanitized();
-            self.refresh();
+            self.state.config = cfg.sanitized();
+            if self.state.config.enabled {
+                self.refresh(true);
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.state.hwnd, SW_HIDE);
+                }
+            }
         }
 
         pub fn update_data(&mut self, data: TaskbarMetrics) {
-            self.data = data;
-            self.refresh();
+            let changed = self.state.data != data;
+            self.state.data = data;
+            self.refresh(changed);
         }
 
         pub fn sync_position(&mut self) {
-            self.refresh();
+            self.refresh(false);
         }
 
-        /// Matches strips to the taskbars that exist right now, then moves / repaints what changed.
-        fn refresh(&mut self) {
-            let primary = primary_tray();
-            let wanted = if self.config.enabled {
-                pick_trays(&self.config.screens, primary, &secondary_trays())
-            } else {
-                Vec::new()
-            };
-            self.strips.retain(|s| {
-                let st = &s.state;
-                st.menu_open || (s.is_alive() && (st.dragging || wanted.contains(&st.tray_hwnd)))
-            });
-            for tray in wanted {
-                if self.strips.iter().any(|s| s.state.tray_hwnd == tray) {
-                    continue;
-                }
-                self.strips.extend(Strip::open(
-                    tray,
-                    primary == Some(tray),
-                    &self.db_path,
-                    self.usd_to_cny,
-                    self.callbacks.clone(),
-                    self.config.clone(),
-                    self.data,
-                ));
+        /// Repaints when asked to, or when the strip moved, changed size or had to be recreated.
+        fn refresh(&mut self, repaint: bool) {
+            let st = &mut self.state;
+            let alive = unsafe { IsWindow(st.hwnd) } != 0;
+            if !st.config.enabled || BUSY.load(Ordering::SeqCst) || (alive && st.dragging) {
+                return;
             }
-            let idle = self.strips.iter_mut().map(|s| &mut s.state);
-            for s in idle.filter(|s| !s.menu_open && !s.dragging) {
-                let before = (s.x, s.w, s.h);
-                let changed = !s.painted || s.config != self.config || s.data != self.data;
-                s.config = self.config.clone();
-                s.data = self.data;
-                s.layout_and_reposition();
-                if changed || before != (s.x, s.w, s.h) {
-                    s.render();
-                    s.painted = true;
-                }
+            let before = (st.hwnd, st.tray_hwnd, st.x, st.w, st.h);
+            if st.layout_and_reposition()
+                && (repaint || before != (st.hwnd, st.tray_hwnd, st.x, st.w, st.h))
+            {
+                st.render();
             }
         }
     }
 
     impl Drop for TaskbarWidget {
         fn drop(&mut self) {
-            self.strips.clear();
             unsafe {
+                if IsWindow(self.state.hwnd) != 0 {
+                    let _ = SetWindowLongPtrW(self.state.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.state.hwnd);
+                }
                 if self.gdip_token != 0 {
                     GdiplusShutdown(self.gdip_token);
                 }
@@ -2189,7 +2143,7 @@ pub use imp::{TaskbarCallbacks, TaskbarMetrics, TaskbarWidget};
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_provider_quota, pick_trays, strip_x, TaskbarConfig, TrayGeom};
+    use super::{home_tray, pick_provider_quota, strip_x, TaskbarConfig, Tray};
     use crate::db::{LimitWindow, ProviderLimits};
     use serde_json::json;
 
@@ -2211,56 +2165,37 @@ mod tests {
     }
 
     #[test]
-    fn a_strip_is_always_visible_whatever_displays_are_plugged_in() {
-        const MAIN: isize = 1;
-        for (screens, others, want) in [
-            ("primary", vec![], vec![MAIN]),
-            ("primary", vec![2, 3], vec![MAIN]),
-            ("secondary", vec![], vec![MAIN]),
-            ("secondary", vec![2, 3], vec![2, 3]),
-            ("all", vec![], vec![MAIN]),
-            ("all", vec![2, 3], vec![MAIN, 2, 3]),
-        ] {
-            assert_eq!(pick_trays(screens, Some(MAIN), &others), want, "{screens} {others:?}");
-        }
+    fn strip_lives_on_the_display_it_was_dropped_on_or_the_main_one() {
+        let tray = |hwnd: isize, screen: &str| Tray { hwnd, screen: screen.into() };
+        let both = [tray(1, "D1"), tray(2, "D2")];
+        let home = |trays: &[Tray], saved| home_tray(trays, saved).map(|(t, s)| (t.hwnd, s));
+        assert_eq!(home(&both, None), Some((1, false)));
+        assert_eq!(home(&both, Some("D1")), Some((1, false)));
+        assert_eq!(home(&both, Some("D2")), Some((2, false)));
+        // Its display is unplugged: stand in on the main one, and go back once it returns.
+        assert_eq!(home(&both[..1], Some("D2")), Some((1, true)));
         // Explorer restarting: nothing to attach to yet, and no crash.
-        assert!(pick_trays("all", None, &[]).is_empty());
+        assert_eq!(home(&[], Some("D2")), None);
     }
 
     #[test]
-    fn dragging_one_screen_never_moves_the_other() {
-        // 2560px main taskbar at 150%, 1920px second taskbar at 100%.
-        let main = TrayGeom { is_primary: true, free_right: 1934, scale: 1.5, primary_scale: 1.5 };
-        let second = TrayGeom { is_primary: false, free_right: 1790, scale: 1.0, primary_scale: 1.5 };
+    fn dropped_position_is_used_only_on_its_own_display_and_kept_in_bounds() {
         let mut cfg = TaskbarConfig::default();
-        assert_eq!(strip_x(&cfg, &main, 330).0, 1934 - 330 - 15);
-        assert_eq!(strip_x(&cfg, &second, 220).0, 1790 - 220 - 10);
-
-        // Main dragged: the second screen mirrors it at the same visual distance.
-        cfg.apply_patch(&json!({ "anchor": "custom", "custom_x": 450, "screens": "all" }));
-        assert_eq!(strip_x(&cfg, &main, 330).0, 450);
-        assert_eq!(strip_x(&cfg, &second, 220).0, 300);
-
-        // Second dragged: it keeps its own spot, main stays, and nudging main no longer moves it.
-        cfg.apply_patch(&json!({ "secondary_x": 900 }));
-        assert_eq!(strip_x(&cfg, &main, 330).0, 450);
-        assert_eq!(strip_x(&cfg, &second, 220).0, 900);
+        assert_eq!(strip_x(&cfg, 1934, 1.5, 330, false), (1589, 15, 1589));
+        cfg.apply_patch(&json!({ "anchor": "custom", "custom_x": 466 }));
+        assert_eq!(strip_x(&cfg, 1934, 1.5, 330, false).0, 466);
+        assert_eq!(strip_x(&cfg, 1934, 1.5, 330, true).0, 1589, "stand-in uses the default spot");
         cfg.apply_patch(&json!({ "offset_x": 40 }));
-        assert_eq!(strip_x(&cfg, &main, 330).0, 450 + 60);
-        assert_eq!(strip_x(&cfg, &second, 220).0, 900);
-
-        // A spot beyond a narrower display is pulled back in; reset follows the main screen again.
-        cfg.apply_patch(&json!({ "secondary_x": 5000 }));
-        assert_eq!(strip_x(&cfg, &second, 220).0, 1790 - 220 - 10);
-        cfg.apply_patch(&json!({ "anchor": "right", "offset_x": 0, "custom_x": null, "secondary_x": null }));
-        assert_eq!(strip_x(&cfg, &second, 220).0, 1790 - 220 - 10);
+        assert_eq!(strip_x(&cfg, 1934, 1.5, 330, false).0, 526);
+        cfg.apply_patch(&json!({ "offset_x": 0, "custom_x": 5000 }));
+        assert_eq!(strip_x(&cfg, 1790, 1.0, 220, false).0, 1560);
     }
 
     #[test]
     fn settings_saved_before_multi_screen_support_still_load() {
         let old = r#"{"enabled":true,"style":"rings","anchor":"custom","custom_x":440,"font_scale":"lg"}"#;
         let cfg = serde_json::from_str::<TaskbarConfig>(old).unwrap().sanitized();
-        assert_eq!((cfg.custom_x, cfg.screens.as_str(), cfg.secondary_x), (Some(440), "primary", None));
+        assert_eq!((cfg.custom_x, cfg.screen), (Some(440), None));
     }
 
     #[test]
