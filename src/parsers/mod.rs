@@ -160,10 +160,7 @@ pub fn db_wal_fingerprint(db_path: &Path) -> Option<(u64, i64, String)> {
 }
 
 pub fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 pub fn save_file_cursor(

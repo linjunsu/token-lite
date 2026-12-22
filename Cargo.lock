@@ -2582,6 +2582,7 @@ dependencies = [
  "chrono",
  "hex",
  "image",
+ "memchr",
  "rusqlite",
  "ruzstd",
  "serde",
