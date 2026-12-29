@@ -63,6 +63,10 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="8" y1="17.5" x2="11" y2="17.5"/><line x1="14" y1="17.5" x2="17" y2="17.5"/></svg>
           <span>任务栏</span>
         </button>
+        <button type="button" class="nav-btn win-only" data-view="peripherals">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="6"/><line x1="12" y1="7" x2="12" y2="10.5"/></svg>
+          <span>外设</span>
+        </button>
       </nav>
       <div class="sidebar-ver">
         <button type="button" class="ver-btn" id="versionCheckBtn" title="点击检查新版本">v0.2.2</button>
@@ -246,6 +250,10 @@
           <div class="limits-detail-grid" id="limitsDetailGrid"></div>
         </section>
 
+        <section id="view-peripherals" class="view" aria-label="键盘与鼠标电量">
+          <div class="limits-detail-grid" id="peripheralGrid"></div>
+        </section>
+
         <section id="view-taskbar" class="view" aria-label="任务栏小条设置">
           <section class="panel">
             <div class="panel-head">
@@ -262,7 +270,10 @@
               <div class="tb-mock-icons" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
               <div class="tb-mac-left" aria-hidden="true"><span>Token Lite</span><span>文件</span><span>视图</span></div>
               <div class="tb-preview-widget" id="tbPreviewWidget"></div>
-              <div class="tb-mock-tray" aria-hidden="true"><span>15:15</span></div>
+              <div class="tb-mock-right">
+                <div class="tb-preview-widget" id="tbPreviewBattery" hidden></div>
+                <div class="tb-mock-tray" aria-hidden="true"><span>15:15</span></div>
+              </div>
             </div>
           </section>
 
@@ -280,6 +291,12 @@
               <button type="button" class="tb-check" data-key="show_today_cost">今日花销</button>
               <button type="button" class="tb-check" data-key="show_today_tokens">今日用量</button>
               <button type="button" class="tb-check" data-key="show_speed">纯吐字速度</button>
+            </div>
+            <div class="tb-form-row tb-battery-row win-only">
+              <span class="tb-label">电量小条</span>
+              <button type="button" class="tb-check" data-key="show_keyboard">键盘电量</button>
+              <button type="button" class="tb-check" data-key="show_mouse">鼠标电量</button>
+              <button type="button" class="side-act auto" id="tbResetBatteryBtn">恢复默认位置</button>
             </div>
           </section>
 

@@ -3,8 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod db;
+#[cfg(windows)]
+mod fade;
 mod limits;
 mod parsers;
+mod peripherals;
 mod pricing;
 mod proto;
 mod server;
@@ -745,6 +748,10 @@ fn load_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
 #[derive(Debug)]
 enum UserEvent {
     Show,
+    #[cfg(windows)]
+    ToggleMain,
+    #[cfg(windows)]
+    MainFaded(u64),
     WinDrag,
     WinResizeNorth,
     WinMinimize,
@@ -854,6 +861,7 @@ struct AppState {
     dock_visible: AtomicBool,
     dock_side: Mutex<&'static str>,
     taskbar_config: Mutex<taskbar::TaskbarConfig>,
+    peripherals: Arc<peripherals::Monitor>,
     update_state: Mutex<updater::UpdateStatus>,
     last_error: Mutex<Option<String>>,
     last_stats: Mutex<Option<parsers::ScanStats>>,
@@ -1052,6 +1060,29 @@ impl AppState {
     }
 }
 
+/// Starts watching keyboard and mouse levels; `notify` runs after a change has been saved.
+fn watch_peripherals(
+    db_path: &Path,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> Arc<peripherals::Monitor> {
+    let known = db::open_db(db_path)
+        .map(|conn| peripherals::load(&conn))
+        .unwrap_or_default();
+    let path = db_path.to_path_buf();
+    let monitor = Arc::new(peripherals::Monitor::new(
+        known,
+        Box::new(move |items| {
+            if let Ok(conn) = db::open_db(&path) {
+                let _ = peripherals::save(&conn, items);
+            }
+            notify();
+        }),
+    ));
+    #[cfg(windows)]
+    monitor.start();
+    monitor
+}
+
 fn format_compact_tokens(n: u64) -> String {
     if n >= 1_000_000_000 {
         format!("{:.2}B", n as f64 / 1e9)
@@ -1195,6 +1226,13 @@ fn handle_request(st: &Arc<AppState>, req: &server::Request) -> server::Response
             }
             Err(e) => server::Response::err(500, &e.to_string()),
         },
+        ("GET", "/api/peripherals") => {
+            #[cfg(windows)]
+            if req.query.contains_key("fresh") {
+                st.peripherals.poll(Duration::from_secs(4));
+            }
+            server::Response::json(&json!({ "items": st.peripherals.snapshot() }))
+        }
         ("POST", "/api/refresh") => {
             let started = st.trigger_scan();
             server::Response::json(&json!({
@@ -1422,6 +1460,7 @@ fn main() {
             let _ = db::sync_rollups(&mut conn);
         }
         let st = Arc::new(AppState {
+            peripherals: watch_peripherals(&db_path, || {}),
             db_path,
             scanning: AtomicBool::new(false),
             limits_refreshing: AtomicBool::new(false),
@@ -1476,12 +1515,16 @@ fn main() {
     let p_move = proxy.clone();
     let p_preview = proxy.clone();
     let p_tb_data = proxy.clone();
+    let p_tb_periph = proxy.clone();
     let p_tb_cfg = proxy.clone();
     let p_tb_tog = proxy.clone();
     let p_upd_ui = proxy.clone();
     let p_tray = proxy.clone();
     let p_quit = proxy.clone();
     let state = Arc::new(AppState {
+        peripherals: watch_peripherals(&db_path, move || {
+            let _ = p_tb_periph.send_event(UserEvent::UpdateTaskbarData);
+        }),
         db_path,
         scanning: AtomicBool::new(false),
         limits_refreshing: AtomicBool::new(false),
@@ -1608,6 +1651,10 @@ fn main() {
     let main_window = main_wb.build(&event_loop).expect("创建主窗口失败");
     #[cfg(windows)]
     win_dock::apply_main_frame(&main_window);
+    #[cfg(windows)]
+    let main_fade = fade::MainWindow::new(tao::platform::windows::WindowExtWindows::hwnd(&main_window));
+    #[cfg(windows)]
+    let p_faded = proxy.clone();
 
     // Flush curved 3-edge dock tab (left/right vertical 54x206, top horizontal notch 224x42; zero blur/animations)
     let init_side = dock_common::load_saved_side(&state.db_path);
@@ -1746,6 +1793,7 @@ fn main() {
             })
             .unwrap_or_default();
         let cb_show = proxy.clone();
+        let cb_toggle = proxy.clone();
         let cb_ref = state.clone();
         let cb_dock = proxy.clone();
         let cb_cfg = state.clone();
@@ -1758,6 +1806,9 @@ fn main() {
             taskbar::TaskbarCallbacks {
                 on_show: Arc::new(move || {
                     let _ = cb_show.send_event(UserEvent::Show);
+                }),
+                on_toggle_main: Arc::new(move || {
+                    let _ = cb_toggle.send_event(UserEvent::ToggleMain);
                 }),
                 on_refresh: Arc::new(move || {
                     cb_ref.trigger_scan();
@@ -1842,10 +1893,26 @@ fn main() {
             ));
         };
         let show_main = || {
-            main_window.set_visible(true);
-            main_window.set_minimized(false);
+            #[cfg(windows)]
+            main_fade.show();
+            #[cfg(not(windows))]
+            {
+                main_window.set_visible(true);
+                main_window.set_minimized(false);
+            }
             main_window.set_focus();
             sync_max_ui(main_window.is_maximized());
+        };
+        let hide_main = || {
+            #[cfg(windows)]
+            {
+                let faded = p_faded.clone();
+                main_fade.hide(move |run| {
+                    let _ = faded.send_event(UserEvent::MainFaded(run));
+                });
+            }
+            #[cfg(not(windows))]
+            main_window.set_visible(false);
         };
         let toggle_dock = || {
             let next = !ev_state.dock_visible.load(Ordering::SeqCst);
@@ -1873,13 +1940,23 @@ fn main() {
                 ..
             } => {
                 if window_id == main_window.id() {
-                    main_window.set_visible(false);
+                    hide_main();
                 } else if window_id == dock_window.id() {
                     ev_state.dock_visible.store(false, Ordering::SeqCst);
                     dock_window.set_visible(false);
                 }
             }
             Event::UserEvent(UserEvent::Show) => show_main(),
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::ToggleMain) => {
+                if main_fade.click_hides() {
+                    hide_main();
+                } else {
+                    show_main();
+                }
+            }
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::MainFaded(run)) => main_fade.finish_hide(run),
             Event::UserEvent(UserEvent::WinDrag) => {
                 let _ = main_window.drag_window();
             }
@@ -1897,9 +1974,7 @@ fn main() {
                 last_maximized = next;
                 sync_max_ui(next);
             }
-            Event::UserEvent(UserEvent::WinClose) => {
-                main_window.set_visible(false);
-            }
+            Event::UserEvent(UserEvent::WinClose) => hide_main(),
             Event::UserEvent(UserEvent::ToggleDock) => toggle_dock(),
             Event::UserEvent(UserEvent::DockDragBegin(coords)) => {
                 let cur = *ev_state.dock_side.lock().unwrap();
@@ -2032,6 +2107,9 @@ fn main() {
             }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::NotifyUiTaskbarSync) => {
+                if let Some(ref mut tb) = taskbar_widget {
+                    tb.config_changed();
+                }
                 let _ = main_webview.evaluate_script(
                     "window.__syncTaskbarConfig&&window.__syncTaskbarConfig();",
                 );

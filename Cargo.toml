@@ -1,6 +1,6 @@
 [package]
 name = "token-lite"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight local-first AI token usage & quota desktop monitor for Windows and macOS"
 license-file = "LICENSE"
@@ -26,6 +26,19 @@ tray-icon = "0.19"
 tao = "0.35"
 wry = { version = "0.55", features = ["transparent"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+] }
 
 [profile.release]
 opt-level = "z"

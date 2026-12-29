@@ -258,6 +258,7 @@ pub struct TraySummary {
     pub today_pure_tok_s: Option<f64>,
     pub limits: Vec<ProviderLimits>,
     pub quota_window: String,
+    pub peripherals: Vec<crate::peripherals::Peripheral>,
 }
 
 static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -1330,6 +1331,7 @@ pub fn query_tray_summary(conn: &Connection) -> TraySummary {
         today_pure_tok_s,
         limits: load_limits(conn),
         quota_window: "weekly".to_string(),
+        peripherals: crate::peripherals::load(conn),
     }
 }
 

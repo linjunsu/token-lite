@@ -72,7 +72,7 @@
 
 ### 2. 可视化任务栏定制
 
-在「任务栏」页中实时预览效果，自由勾选 6 项指标、切换额度统计口径（`7 天周额度` / `5 小时窗口` / `最紧窗口`）、版式、停靠区域、5 套配色与自定义取色器，所有改动即时同步到任务栏且不会覆盖你拖动好的自定义位置。
+在「任务栏」页中实时预览效果，自由勾选 6 项指标、单独开关键盘与鼠标的电量小条、切换额度统计口径（`7 天周额度` / `5 小时窗口` / `最紧窗口`）、版式、停靠区域、5 套配色与自定义取色器，所有改动即时同步到任务栏且不会覆盖你拖动好的自定义位置。
 
 <div align="center">
   <img src="docs/images/feature-taskbar.png" alt="任务栏可视化设置工作室" width="100%" />
@@ -88,14 +88,18 @@
 
 ### 4. 三家官方剩余额度与重置倒计时
 
-后台每 60 秒静默刷新 Codex 与 Antigravity 的官方接口或本地 CLI 额度，展示各周期窗口余量与精确重置倒计时。Claude 的额度接口有限流，每 3 分钟查一次；被限流时自动拉长间隔，并保留上次查到的额度。
+后台每 60 秒静默刷新 Codex 的官方接口额度；Antigravity 优先复用状态栏快照，未开启会话时每 10 分钟通过本地 CLI 查一次，失败时拉长间隔。界面展示各周期窗口余量与精确重置倒计时。Claude 的额度接口有限流，每 3 分钟查一次；被限流时自动拉长间隔，并保留上次查到的额度。
 
-> **让 Claude 额度实时更新（可选）**：Claude Code 每次回复都会把额度交给[状态栏脚本](https://code.claude.com/docs/en/statusline)。在你的脚本里把它存下来，Token Lite 就直接读这份，基本不再请求接口：
+> **让 Claude / Antigravity 额度实时更新（可选）**：Claude Code 与 `agy` CLI 都会把实时额度交给各自的状态栏脚本。在脚本里把它存下来，Token Lite 就直接读这份快照，不再频繁请求接口或拉起本地 CLI：
 >
 > ```js
-> // data 是状态栏脚本从 stdin 读到的 JSON
+> // Claude Code (~/.claude/statusline.js)
 > if (data.rate_limits) fs.writeFileSync(path.join(os.homedir(), '.claude', 'token-lite-rate-limits.json'),
 >   JSON.stringify({ at: Date.now(), rate_limits: data.rate_limits }));
+>
+> // Antigravity CLI (~/.gemini/antigravity-cli/statusline.js)
+> if (data.quota) fs.writeFileSync(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'token-lite-quota.json'),
+>   JSON.stringify({ at: Date.now(), email: data.email || null, quota: data.quota }));
 > ```
 
 <div align="center">
@@ -109,8 +113,8 @@
 | 工具 | 本地数据来源（严格只读） | 主 / 子会话归并 | 缓存命中率 | 纯吐字速度（扣首字） | 官方剩余额度 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **Claude Code** | `~/.claude/projects/**/*.jsonl` | ✅ | ✅ | ✅ 首块计时配对（2.1.300+） | ✅ OAuth 官方接口 |
-| **Codex** | `~/.codex/sessions/**/*.jsonl` | ✅ | ✅ | ✅ 思考 / 正文段计时配对 | ✅ 官方接口 + 本地快照回退 |
-| **Antigravity** | `~/.gemini/antigravity*/conversations/*.db` | ✅ | ✅ | ✅ 精确流式配对 | ✅ 本地 `agy usage --json` |
+| **Codex** | `~/.codex/sessions/**/*.jsonl` | ✅ | ✅ | ✅ 思考 / 正文段计时配对 | ✅ 官方接口 + 只读 CLI 兜底 |
+| **Antigravity** | `~/.gemini/antigravity*/conversations/*.db` | ✅ | ✅ | ✅ 精确流式配对 | ✅ 状态栏快照 + `agy usage --json` |
 | **DSH** *(DeepSeek Harness)* | `~/.dsh/sessions/**/*.zst` | ✅ | ✅ | ✅ 精确流式配对 | — |
 | **ZCode** | `~/.zcode/` 本地会话库 | ✅ | ✅ | ✅ 精确流式配对 | — |
 
@@ -132,7 +136,7 @@ flowchart LR
     B --> C["SQLite WAL 账本<br/>calls + dirty_days + rollup"]
     D["官方额度后台轮询<br/>60s 静默更新"] --> C
     C --> E["本地 HTTP 服务<br/>127.0.0.1:47821"]
-    E --> F["主界面 WebView2<br/>概览 · 会话 · 项目 · 额度 · 任务栏"]
+    E --> F["主界面 WebView2<br/>概览 · 会话 · 项目 · 额度 · 任务栏 · 外设"]
     E --> G["三边贴边弧形小条<br/>0px 吸附 · 实时变向"]
     C -->|"零额外浏览器进程"| H["Win11 原生任务栏<br/>Shell_TrayWnd + GDI+ 分层子窗"]
 ```

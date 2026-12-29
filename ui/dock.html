@@ -145,6 +145,10 @@ html,body{width:100%;height:100%;margin:0;overflow:hidden;background:transparent
       const gemini = p.windows.filter(w => /gemini/i.test(String(w.label || '')));
       if (gemini.length) return gemini;
     }
+    if (p.provider === 'claude') {
+      const shared = p.windows.filter(w => !String(w.label || '').includes(' · '));
+      if (shared.length) return shared;
+    }
     return p.windows;
   }
 
