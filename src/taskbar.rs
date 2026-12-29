@@ -1401,8 +1401,10 @@ mod imp {
                 let byte_len = (w * h * 4) as usize;
                 // Clicks fall through fully transparent pixels, so the gaps get an invisible trace of black.
                 std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len)
-                    .chunks_exact_mut(4)
-                    .for_each(|px| px.copy_from_slice(&[0, 0, 0, 1]));
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|px| *px = [0, 0, 0, 1]);
 
                 let mut gbmp: *mut c_void = null_mut();
                 let mut gfx: *mut c_void = null_mut();

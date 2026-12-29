@@ -75,6 +75,16 @@ impl Fade {
         set: impl Fn(u8) + Send + 'static,
         done: impl FnOnce(u64) + Send + 'static,
     ) {
+        self.to_animated(target, animations_on(), set, done);
+    }
+
+    fn to_animated(
+        &self,
+        target: u8,
+        animate: bool,
+        set: impl Fn(u8) + Send + 'static,
+        done: impl FnOnce(u64) + Send + 'static,
+    ) {
         let (run, from) = {
             let mut s = self.state.lock().unwrap();
             s.run += 1;
@@ -82,7 +92,7 @@ impl Fade {
         };
         let state = self.state.clone();
         let ms = if target > from { self.timing.show_ms } else { self.timing.hide_ms };
-        let full = if animations_on() { Duration::from_millis(ms) } else { Duration::ZERO };
+        let full = if animate { Duration::from_millis(ms) } else { Duration::ZERO };
         std::thread::spawn(move || {
             // Counts from the first frame on screen, not from the work of bringing the window up.
             let mut start = None;
@@ -332,13 +342,23 @@ mod tests {
 
     #[test]
     fn a_new_fade_takes_over_where_the_old_one_was() {
-        let fade = Fade::new(255, Timing { show_ms: 200, hide_ms: 200 });
+        let fade = Fade::new(255, Timing { show_ms: 400, hide_ms: 400 });
         let (log, seen) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
         let (l1, l2) = (log.clone(), log.clone());
         let (d1, d2) = (log.clone(), log);
-        fade.to(0, move |a| l1.send(("out", a)).unwrap(), move |_| d1.send(("out done", 0)).unwrap());
-        std::thread::sleep(MS(120));
-        fade.to(255, move |a| l2.send(("in", a)).unwrap(), move |_| d2.send(("in done", 0)).unwrap());
+        fade.to_animated(
+            0,
+            true,
+            move |a| {
+                let _ = started_tx.send(());
+                l1.send(("out", a)).unwrap();
+            },
+            move |_| d1.send(("out done", 0)).unwrap(),
+        );
+        started_rx.recv_timeout(MS(1000)).unwrap();
+        std::thread::sleep(MS(80));
+        fade.to_animated(255, true, move |a| l2.send(("in", a)).unwrap(), move |_| d2.send(("in done", 0)).unwrap());
         let all: Vec<(&str, u8)> = seen.iter().collect();
         assert!(!all.iter().any(|e| e.0 == "out done"), "a replaced fade must not hide the window");
         assert_eq!(all.last(), Some(&("in done", 0)));
