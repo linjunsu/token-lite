@@ -258,6 +258,7 @@ pub struct TraySummary {
     pub today_pure_tok_s: Option<f64>,
     pub limits: Vec<ProviderLimits>,
     pub quota_window: String,
+    pub peripherals: Vec<crate::peripherals::Peripheral>,
 }
 
 static INITIALIZED_DBS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -1128,8 +1129,11 @@ pub fn query_sessions(conn: &Connection, q: &SessionQuery<'_>) -> Result<Session
             let cache_read_tokens = r.get::<_, i64>(8)?.max(0) as u64;
             let cache_write_tokens = r.get::<_, i64>(9)?.max(0) as u64;
             let denom_in = input_tokens + cache_read_tokens + cache_write_tokens;
-            let cache_hit_pct = (denom_in > 0)
-                .then(|| (cache_read_tokens as f64) * 100.0 / (denom_in as f64));
+            let cache_hit_pct = if denom_in > 0 {
+                Some((cache_read_tokens as f64) * 100.0 / (denom_in as f64))
+            } else {
+                None
+            };
             Ok(SessionItem {
                 client: r.get(0)?,
                 session_id: r.get(1)?,
@@ -1214,7 +1218,11 @@ pub fn query_session_children(
         let cr = r.get::<_, i64>(16)?.max(0) as u64;
         let cw = r.get::<_, i64>(17)?.max(0) as u64;
         let denom_in = inp + cr + cw;
-        let cache_hit_pct = (denom_in > 0).then(|| (cr as f64) * 100.0 / (denom_in as f64));
+        let cache_hit_pct = if denom_in > 0 {
+            Some((cr as f64) * 100.0 / (denom_in as f64))
+        } else {
+            None
+        };
         Ok(SessionChild {
             session_id: r.get(0)?,
             title: r.get(1)?,
@@ -1330,6 +1338,7 @@ pub fn query_tray_summary(conn: &Connection) -> TraySummary {
         today_pure_tok_s,
         limits: load_limits(conn),
         quota_window: "weekly".to_string(),
+        peripherals: crate::peripherals::load(conn),
     }
 }
 

@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "token-lite"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2592,6 +2592,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "walkdir",
+ "windows",
  "wry",
 ]
 

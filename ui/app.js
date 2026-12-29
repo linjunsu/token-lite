@@ -39,12 +39,28 @@
     sessions: '会话',
     projects: '项目',
     limits: '额度',
-    taskbar: '任务栏'
+    taskbar: '任务栏',
+    peripherals: '外设'
+  };
+
+  // Same shapes as assets/device_*.png, which the taskbar strip draws.
+  const PERIPHERAL_ICON = {
+    keyboard: '<path fill="currentColor" fill-rule="evenodd" d="M4 4.5h16a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM4 8v2.6h2.5V8zM8.5 8v2.6H11V8zM13 8v2.6h2.5V8zM17.5 8v2.6H20V8zM6.5 13.5V16h11v-2.5z"/>',
+    mouse: '<path fill="currentColor" fill-rule="evenodd" d="M12 1.5a6.8 6.8 0 0 1 6.8 6.8v7.4a6.8 6.8 0 0 1-13.6 0V8.3A6.8 6.8 0 0 1 12 1.5zM12 4.8a1.4 1.4 0 0 0-1.4 1.4v3.6a1.4 1.4 0 0 0 2.8 0V6.2A1.4 1.4 0 0 0 12 4.8z"/>'
+  };
+
+  const PERIPHERAL_LINK = {
+    wireless: { text: '2.4G', cls: 'src-badge' },
+    bluetooth: { text: '蓝牙', cls: 'src-badge' },
+    asleep: { text: '休眠', cls: 'src-badge muted', note: '唤醒后更新' },
+    wired: { text: '插线', cls: 'src-badge', note: '拔线后更新' },
+    absent: { text: '未连接', cls: 'src-badge muted', note: '连上后更新' }
   };
 
   const SOURCE_LABEL = {
     oauth: '官方接口',
     cli: '本地 CLI',
+    rpc: '本地 CLI',
     local: '会话快照',
     error: '异常'
   };
@@ -69,6 +85,7 @@
     tray: null,
     taskbarConfig: null,
     update: null,
+    peripheralTimer: null,
     verFeedbackTimer: null,
     reqSeq: 0
   };
@@ -212,6 +229,11 @@
     const strip = el('statusStrip');
     const st = state.status;
     if (st && st.platform) syncPlatformUi(st.platform);
+    // The ledger's sync time would read as the time of the battery levels.
+    if (state.view === 'peripherals') {
+      strip.textContent = '';
+      return;
+    }
     const ov = state.overview;
     if (st && st.scanning) {
       strip.textContent = '正在后台增量扫描本地记录…';
@@ -716,6 +738,34 @@
     }).join('');
   }
 
+  function renderPeripherals(items) {
+    el('peripheralGrid').innerHTML = items.length ? items.map(p => {
+      const known = p.pct != null;
+      const pct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+      const tone = meterTone('battery', pct);
+      const pctCls = !known || tone.startsWith('brand') ? 'win-pct' : 'win-pct ' + tone;
+      const link = PERIPHERAL_LINK[p.link] || PERIPHERAL_LINK.absent;
+      const updated = known ? `<span class="limit-time">更新于 ${esc(fmtRelative(p.updated_at_ms))}</span>` : '';
+      const note = p.charging ? '正在充电' : (link.note || (p.kind === 'keyboard' ? '打字时更新' : '自动更新'));
+      return `<div class="limit-detail-card">
+        <div class="quota-top">
+          <div class="provider-id"><span class="brand-dot"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">${PERIPHERAL_ICON[p.kind] || ''}</svg></span><span>${esc(p.name)}</span></div>
+          <div class="limit-head-right">${updated}<span class="${link.cls}">${esc(link.text)}</span></div>
+        </div>
+        <div class="limit-windows-grid single"><div class="limit-win-tile">
+          <div class="win-line"><span class="win-label">剩余电量</span><span class="${pctCls}">${known ? pct + '%' : '—'}</span></div>
+          <div class="meter ${known ? tone : ''}"><i style="width:${pct}%"></i></div>
+          <div class="limit-reset">${esc(note)}</div>
+        </div></div>
+      </div>`;
+    }).join('') : '<div class="limit-detail-card is-compact"><div class="quota-top"><span class="limit-inline-msg">没有检测到支持的键盘或鼠标</span></div></div>';
+  }
+
+  async function loadPeripherals(fresh) {
+    const data = await apiGet('/api/peripherals' + (fresh ? '?fresh=1' : ''));
+    if (state.view === 'peripherals') renderPeripherals(data.items || []);
+  }
+
   async function loadOverview() {
     const seq = ++state.reqSeq;
     const [status, ov, lim, tray] = await Promise.all([
@@ -784,7 +834,7 @@
     dkBtn.classList.toggle('active', dockOn);
     dkBtn.textContent = dockOn ? '边缘条：开' : '边缘条：关';
 
-    document.querySelectorAll('#tbItemChecks .tb-check').forEach(btn => {
+    document.querySelectorAll('.tb-check').forEach(btn => {
       const k = btn.getAttribute('data-key');
       const checked = Boolean(cfg[k]);
       btn.classList.toggle('active', checked);
@@ -824,6 +874,10 @@
           const gemini = p.windows.filter(w => /gemini/i.test(String(w.label || '')));
           if (gemini.length) return gemini;
         }
+        if (key === 'claude') {
+          const shared = p.windows.filter(w => !String(w.label || '').includes(' · '));
+          if (shared.length) return shared;
+        }
         return p.windows;
       })();
       const minOf = arr => {
@@ -845,6 +899,10 @@
       const spd = tray.today_pure_tok_s != null ? Math.round(tray.today_pure_tok_s) + 't/s' : '—';
       items.push({ type: 's', label: '吐字', value: spd });
     }
+    const batteries = [['show_keyboard', 'keyboard', '键盘'], ['show_mouse', 'mouse', '鼠标']].filter(([key]) => cfg[key]).map(([, kind, label]) => {
+      const dev = (tray.peripherals || []).find(p => p.kind === kind);
+      return { type: 'q', key: kind, short: label, pct: dev && dev.pct != null ? dev.pct : null, col: '#5fbe96', svg: PERIPHERAL_ICON[kind] };
+    });
 
     const themeColors = {
       brand: { lbl: '#b6c0d0', val: '#eef2f8', col2: '#94b6ff' },
@@ -855,6 +913,37 @@
     };
     const pal = themeColors[cfg.theme] || themeColors.brand;
 
+    const stripHtml = items => {
+      if (cfg.style === 'compact') {
+        const cols = [];
+        for (let i = 0; i < items.length; i += 2) cols.push(items.slice(i, i + 2));
+        return `<div class="tb-pv-cols">${cols.map((col, ci) => {
+          const lc = ci % 2 === 1 ? pal.col2 : pal.lbl;
+          return `<div class="tb-pv-col">${col.map(it => {
+            const lbl = it.type === 'q' ? it.short : it.label;
+            const val = it.type === 'q' ? (it.pct === null ? '—' : Math.round(it.pct) + '%') : it.value;
+            const vc = it.type === 'q' && it.pct !== null && it.pct < 40
+              ? (it.pct < 15 ? '#ff8c86' : '#f5cc86')
+              : (ci % 2 === 1 ? pal.col2 : pal.val);
+            const ic = it.type === 'q'
+              ? `<span class="tb-pv-ic ${it.key === 'codex' ? 'inv' : ''}" style="color:${it.col}"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">${it.svg || clientInfo(it.key).svg}</svg></span>`
+              : '';
+            return `<div class="tb-pv-line"><span class="tb-pv-lbl" style="color:${lc}">${ic}${esc(lbl)}</span><strong style="color:${vc}">${esc(val)}</strong></div>`;
+          }).join('')}</div>`;
+        }).join('')}</div>`;
+      }
+      return items.map(it => {
+        if (it.type === 'q') {
+          const low = it.pct !== null && it.pct < 40;
+          const ringCol = it.pct === null ? '#4a5568' : (low ? (it.pct < 15 ? '#f0807c' : '#e0b36e') : (cfg.theme === 'brand' ? it.col : pal.val));
+          const txtCol = it.pct === null ? '#808a98' : (low ? (it.pct < 15 ? '#ffa8a2' : '#f2ce92') : pal.val);
+          const pctTxt = it.pct === null ? '—' : Math.round(it.pct) + '%';
+          return `<span class="tb-pv-ring"><span class="tb-pv-dot" style="color:${ringCol}"><svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true">${it.svg || clientInfo(it.key).svg}</svg></span><span style="color:${txtCol}">${esc(pctTxt)}</span></span>`;
+        }
+        return `<span class="tb-pv-stat"><span style="color:${pal.lbl}">${esc(it.label)}</span><strong style="color:${pal.val}">${esc(it.value)}</strong></span>`;
+      }).join('');
+    };
+
     if (isMac) {
       const parts = items.map(it => {
         if (it.type === 'q') return `${it.short} ${it.pct === null ? '—' : Math.round(it.pct) + '%'}`;
@@ -862,33 +951,10 @@
       });
       const txt = cfg.enabled && parts.length ? parts.join(' · ') : '';
       preview.innerHTML = `<span class="tb-mac-bar"><img src="/icon.png" alt="" />${txt ? `<span>${esc(txt)}</span>` : ''}</span>`;
-    } else if (cfg.style === 'compact') {
-      const cols = [];
-      for (let i = 0; i < items.length; i += 2) cols.push(items.slice(i, i + 2));
-      preview.innerHTML = `<div class="tb-pv-cols">${cols.map((col, ci) => {
-        const lc = ci % 2 === 1 ? pal.col2 : pal.lbl;
-        return `<div class="tb-pv-col">${col.map(it => {
-          const lbl = it.type === 'q' ? it.short : it.label;
-          const val = it.type === 'q' ? (it.pct === null ? '—' : Math.round(it.pct) + '%') : it.value;
-          const vc = it.type === 'q' && it.pct !== null && it.pct < 15
-            ? '#ff8c86'
-            : (ci % 2 === 1 ? pal.col2 : pal.val);
-          const ic = it.type === 'q'
-            ? `<span class="tb-pv-ic ${it.key === 'codex' ? 'inv' : ''}"><svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">${clientInfo(it.key).svg}</svg></span>`
-            : '';
-          return `<div class="tb-pv-line"><span class="tb-pv-lbl" style="color:${lc}">${ic}${esc(lbl)}</span><strong style="color:${vc}">${esc(val)}</strong></div>`;
-        }).join('')}</div>`;
-      }).join('')}</div>`;
     } else {
-      preview.innerHTML = items.map(it => {
-        if (it.type === 'q') {
-          const ringCol = it.pct === null ? '#4a5568' : (it.pct < 15 ? '#f0807c' : (cfg.theme === 'brand' ? it.col : pal.val));
-          const txtCol = it.pct === null ? '#808a98' : (it.pct < 15 ? '#ffa8a2' : pal.val);
-          const pctTxt = it.pct === null ? '—' : Math.round(it.pct) + '%';
-          return `<span class="tb-pv-ring"><span class="tb-pv-dot" style="color:${ringCol}"><svg width="11" height="11" viewBox="0 0 24 24" aria-hidden="true">${clientInfo(it.key).svg}</svg></span><span style="color:${txtCol}">${esc(pctTxt)}</span></span>`;
-        }
-        return `<span class="tb-pv-stat"><span style="color:${pal.lbl}">${esc(it.label)}</span><strong style="color:${pal.val}">${esc(it.value)}</strong></span>`;
-      }).join('');
+      preview.innerHTML = stripHtml(items);
+      el('tbPreviewBattery').hidden = !batteries.length;
+      el('tbPreviewBattery').innerHTML = stripHtml(batteries);
     }
   }
 
@@ -1008,6 +1074,7 @@
       else if (state.view === 'projects') await loadProjects();
       else if (state.view === 'limits') await loadLimits();
       else if (state.view === 'taskbar') await loadTaskbar();
+      else if (state.view === 'peripherals') await loadPeripherals(true);
     } catch (e) {
       el('statusStrip').textContent = '读取本地服务失败：' + e.message;
     }
@@ -1016,7 +1083,10 @@
   function switchView(name) {
     state.view = name;
     el('stageTitle').textContent = VIEW_TITLE[name] || '概览';
-    el('periodTabs').hidden = name === 'limits' || name === 'taskbar';
+    el('periodTabs').hidden = name === 'limits' || name === 'taskbar' || name === 'peripherals';
+    updateStatusStrip();
+    clearInterval(state.peripheralTimer);
+    if (name === 'peripherals') state.peripheralTimer = setInterval(() => loadPeripherals(false).catch(() => {}), 5000);
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.getAttribute('data-view') === name));
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
     loadCurrentView();
@@ -1123,7 +1193,7 @@
     await apiPost('/api/dock/toggle');
     await loadTaskbar();
   });
-  document.querySelectorAll('#tbItemChecks .tb-check').forEach(btn => {
+  document.querySelectorAll('.tb-check').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!state.taskbarConfig) return;
       const k = btn.getAttribute('data-key');
@@ -1149,6 +1219,7 @@
     clearTimeout(offsetTimer);
     offsetTimer = setTimeout(() => saveTaskbarConfig({ offset_x: val }), 60);
   });
+  el('tbResetBatteryBtn').addEventListener('click', () => saveTaskbarConfig({ battery_x: null }));
   el('tbResetPosBtn').addEventListener('click', () => saveTaskbarConfig({ anchor: 'right', offset_x: 0, custom_x: null }));
   document.querySelectorAll('#tbThemeChips .tb-theme-btn').forEach(btn => {
     btn.addEventListener('click', () => saveTaskbarConfig({ theme: btn.getAttribute('data-theme') }));

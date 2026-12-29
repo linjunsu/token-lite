@@ -1,7 +1,11 @@
-//! Native Windows 11 taskbar monitor widget embedded directly inside a taskbar: one strip, which can
-//! be dragged from the main taskbar (`Shell_TrayWnd`) onto another display's (`Shell_SecondaryTrayWnd`).
+//! Native Windows 11 taskbar monitor widgets embedded directly inside a taskbar: a usage strip and a
+//! battery strip, each placed and hidden on its own. Both can be dragged from the main taskbar
+//! (`Shell_TrayWnd`) onto another display's (`Shell_SecondaryTrayWnd`).
 //! Supports customizable items, ring vs 2-row compact telemetry layout, anchor/offset/drag positioning,
 //! and preset/custom colors. Zero extra WebView2 process, 0% idle CPU.
+
+#[cfg(any(windows, test))]
+mod details;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +20,16 @@ pub struct TaskbarConfig {
     pub show_today_cost: bool,
     pub show_today_tokens: bool,
     pub show_speed: bool,
+    pub show_keyboard: bool,
+    pub show_mouse: bool,
     pub anchor: String, // "right" | "left" | "custom"
     pub offset_x: i32,  // logical px horizontal fine adjustment
     pub custom_x: Option<i32>,
     /// Display whose taskbar the strip was dropped on; None = the main one.
     pub screen: Option<String>,
+    /// Same two for the battery strip, which is on as long as it has a device to show.
+    pub battery_x: Option<i32>,
+    pub battery_screen: Option<String>,
     pub theme: String, // "brand" | "neon" | "mono" | "warm" | "custom"
     pub text_color: String,
     pub accent_color: String,
@@ -39,10 +48,14 @@ impl Default for TaskbarConfig {
             show_today_cost: false,
             show_today_tokens: false,
             show_speed: false,
+            show_keyboard: false,
+            show_mouse: false,
             anchor: "right".to_string(),
             offset_x: 0,
             custom_x: None,
             screen: None,
+            battery_x: None,
+            battery_screen: None,
             theme: "brand".to_string(),
             text_color: "#EEF2F8".to_string(),
             accent_color: "#7EA5FF".to_string(),
@@ -132,6 +145,12 @@ impl TaskbarConfig {
         if let Some(v) = obj.get("show_speed").and_then(|x| x.as_bool()) {
             self.show_speed = v;
         }
+        if let Some(v) = obj.get("show_keyboard").and_then(|x| x.as_bool()) {
+            self.show_keyboard = v;
+        }
+        if let Some(v) = obj.get("show_mouse").and_then(|x| x.as_bool()) {
+            self.show_mouse = v;
+        }
         if let Some(v) = obj.get("anchor").and_then(|x| x.as_str()) {
             self.anchor = v.to_string();
         }
@@ -143,6 +162,13 @@ impl TaskbarConfig {
                 self.custom_x = None;
             } else if let Some(n) = v.as_i64() {
                 self.custom_x = Some(n as i32);
+            }
+        }
+        if let Some(v) = obj.get("battery_x") {
+            if v.is_null() {
+                self.battery_x = None;
+            } else if let Some(n) = v.as_i64() {
+                self.battery_x = Some(n as i32);
             }
         }
         if let Some(v) = obj.get("theme").and_then(|x| x.as_str()) {
@@ -199,6 +225,26 @@ fn strip_x(cfg: &TaskbarConfig, free_right: i32, scale: f64, w: i32, stand_in: b
     (x.clamp(min_x, max_x), min_x, max_x)
 }
 
+/// Same for the battery strip: where it was dropped, otherwise beside the tray / clock, or next to
+/// the usage strip (`other`: x and width) when that one is already there.
+#[cfg(any(windows, test))]
+fn battery_x(
+    saved: Option<i32>,
+    free_right: i32,
+    scale: f64,
+    w: i32,
+    other: Option<(i32, i32)>,
+) -> (i32, i32, i32) {
+    let pad = (10.0 * scale).round() as i32;
+    let min_x = pad;
+    let max_x = (free_right - w - pad).max(min_x);
+    let x = saved.unwrap_or_else(|| match other {
+        Some((x, other_w)) if x < max_x + w && max_x < x + other_w => x - w - pad,
+        _ => max_x,
+    });
+    (x.clamp(min_x, max_x), min_x, max_x)
+}
+
 fn is_hex_color(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 7 && b[0] == b'#' && b[1..].iter().all(|c| c.is_ascii_hexdigit())
@@ -229,6 +275,13 @@ fn scoped_windows(p: &crate::db::ProviderLimits) -> Vec<&crate::db::LimitWindow>
             .collect();
         if !gemini.is_empty() {
             return gemini;
+        }
+    }
+    if p.provider == "claude" {
+        // A single model's own limit ("Fable · 7 天") says nothing about the rest of the plan.
+        let shared: Vec<_> = p.windows.iter().filter(|w| !w.label.contains(" · ")).collect();
+        if !shared.is_empty() {
+            return shared;
         }
     }
     p.windows.iter().collect()
@@ -335,8 +388,14 @@ pub fn format_menubar_title(
 
 #[cfg(windows)]
 mod imp {
-    use super::{home_tray, strip_x, TaskbarConfig, Tray};
+    mod card;
+    mod text;
+
+    use super::{battery_x, details, home_tray, strip_x, TaskbarConfig, Tray};
     use crate::db::{self, TraySummary};
+    use crate::peripherals::{pct_of, Kind};
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use crate::win_dock;
     use image::imageops::FilterType;
     use std::ffi::c_void;
@@ -348,6 +407,22 @@ mod imp {
     const BRAND_CLAUDE_PNG: &[u8] = include_bytes!("../assets/brand_claude.png");
     const BRAND_CODEX_PNG: &[u8] = include_bytes!("../assets/brand_codex.png");
     const BRAND_AG_PNG: &[u8] = include_bytes!("../assets/brand_antigravity.png");
+    const KEYBOARD_PNG: &[u8] = include_bytes!("../assets/device_keyboard.png");
+    const MOUSE_PNG: &[u8] = include_bytes!("../assets/device_mouse.png");
+    /// Indexed by `DisplayItem::Quota::brand_idx`.
+    const RING_ICONS: [&[u8]; 5] =
+        [BRAND_CLAUDE_PNG, BRAND_CODEX_PNG, BRAND_AG_PNG, KEYBOARD_PNG, MOUSE_PNG];
+
+    type Rgb = (u8, u8, u8);
+
+    /// Their colour on a dark and on a light taskbar.
+    const RING_RGB: [(Rgb, Rgb); 5] = [
+        ((224, 139, 102), (201, 104, 68)),
+        ((226, 232, 240), (24, 30, 41)),
+        ((92, 155, 255), (37, 99, 235)),
+        ((95, 190, 150), (32, 132, 104)),
+        ((95, 190, 150), (32, 132, 104)),
+    ];
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -499,6 +574,8 @@ mod imp {
         ) -> i32;
         fn GetDpiForWindow(hwnd: isize) -> u32;
         fn IsWindow(hwnd: isize) -> i32;
+        fn SetTimer(hwnd: isize, id: usize, ms: u32, f: *const c_void) -> usize;
+        fn KillTimer(hwnd: isize, id: usize) -> i32;
         fn SetCapture(hwnd: isize) -> isize;
         fn ReleaseCapture() -> i32;
         fn GetCursorPos(pt: *mut Point) -> i32;
@@ -575,7 +652,6 @@ mod imp {
         fn GdipDisposeImage(image: *mut c_void) -> i32;
         fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
         fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
-        fn GdipSetTextRenderingHint(graphics: *mut c_void, hint: i32) -> i32;
         fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
         fn GdipDeleteBrush(brush: *mut c_void) -> i32;
         fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
@@ -617,37 +693,6 @@ mod imp {
         ) -> i32;
         fn GdipClosePathFigure(path: *mut c_void) -> i32;
         fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
-        fn GdipCreateFontFamilyFromName(
-            name: *const u16,
-            collection: *mut c_void,
-            family: *mut *mut c_void,
-        ) -> i32;
-        fn GdipDeleteFontFamily(family: *mut c_void) -> i32;
-        fn GdipCreateFont(
-            family: *mut c_void,
-            em_size: f32,
-            style: i32,
-            unit: i32,
-            font: *mut *mut c_void,
-        ) -> i32;
-        fn GdipDeleteFont(font: *mut c_void) -> i32;
-        fn GdipCreateStringFormat(
-            format_attributes: i32,
-            language: u16,
-            format: *mut *mut c_void,
-        ) -> i32;
-        fn GdipSetStringFormatAlign(format: *mut c_void, align: i32) -> i32;
-        fn GdipSetStringFormatLineAlign(format: *mut c_void, align: i32) -> i32;
-        fn GdipDeleteStringFormat(format: *mut c_void) -> i32;
-        fn GdipDrawString(
-            graphics: *mut c_void,
-            string: *const u16,
-            length: i32,
-            font: *mut c_void,
-            layout_rect: *const RectF,
-            format: *mut c_void,
-            brush: *mut c_void,
-        ) -> i32;
     }
 
     const WS_POPUP: u32 = 0x8000_0000;
@@ -671,8 +716,6 @@ mod imp {
     const DIB_RGB_COLORS: u32 = 0;
     const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
     const UNIT_PIXEL: i32 = 2;
-    const FONT_STYLE_REGULAR: i32 = 0;
-    const FONT_STYLE_BOLD: i32 = 1;
     const LINE_CAP_ROUND: i32 = 2;
     const TME_LEAVE: u32 = 0x0000_0002;
 
@@ -683,6 +726,13 @@ mod imp {
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CAPTURECHANGED: u32 = 0x0215;
     const WM_NULL: u32 = 0x0000;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const MA_NOACTIVATE: isize = 3;
+    /// Own message: the card has faded out (wparam = number of that fade).
+    const WM_CARD_GONE: u32 = 0x8001;
+    const HOVER_TIMER: usize = 1;
+    const HOVER_MS: u32 = 350;
 
     const MF_STRING: u32 = 0x0000_0000;
     const MF_SEPARATOR: u32 = 0x0000_0800;
@@ -695,7 +745,7 @@ mod imp {
     const CMD_TOGGLE_STYLE: i32 = 103;
     const CMD_TOGGLE_DOCK: i32 = 104;
     const CMD_RESET_POS: i32 = 105;
-    const CMD_HIDE_TASKBAR: i32 = 106;
+    const CMD_HIDE_STRIP: i32 = 106;
 
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
@@ -815,6 +865,15 @@ mod imp {
         }
     }
 
+    /// Ring plus reading, before font scaling; "100%" has a digit more than the rest.
+    fn ring_width(pct: Option<f64>) -> f64 {
+        if pct.is_some_and(|p| p.round() >= 100.0) {
+            63.0
+        } else {
+            56.0
+        }
+    }
+
     #[derive(Clone, Copy, Default, PartialEq)]
     pub struct TaskbarMetrics {
         pub claude: Option<f64>,
@@ -823,6 +882,8 @@ mod imp {
         pub today_cost_usd: f64,
         pub today_tokens: u64,
         pub today_pure_tok_s: Option<f64>,
+        pub keyboard: Option<f64>,
+        pub mouse: Option<f64>,
     }
 
     impl TaskbarMetrics {
@@ -838,6 +899,8 @@ mod imp {
                 today_cost_usd: t.today_cost_usd,
                 today_tokens: t.today_tokens,
                 today_pure_tok_s: t.today_pure_tok_s,
+                keyboard: pct_of(&t.peripherals, Kind::Keyboard),
+                mouse: pct_of(&t.peripherals, Kind::Mouse),
             }
         }
     }
@@ -952,8 +1015,10 @@ mod imp {
         }
     }
 
+    #[derive(Clone)]
     pub struct TaskbarCallbacks {
         pub on_show: Arc<dyn Fn() + Send + Sync>,
+        pub on_toggle_main: Arc<dyn Fn() + Send + Sync>,
         pub on_refresh: Arc<dyn Fn() + Send + Sync>,
         pub on_toggle_dock: Arc<dyn Fn() + Send + Sync>,
         pub on_config_changed: Arc<dyn Fn(TaskbarConfig) + Send + Sync>,
@@ -982,14 +1047,25 @@ mod imp {
             .collect()
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Strip {
+        Usage,
+        Battery,
+    }
+
     struct InnerState {
+        strip: Strip,
+        /// Taskbar, x and width of the other strip, for the battery strip to keep clear of.
+        other: Option<(isize, i32, i32)>,
         hwnd: isize,
         tray_hwnd: isize,
         stand_in: bool,
         db_path: PathBuf,
         usd_to_cny: f64,
         callbacks: TaskbarCallbacks,
-        config: TaskbarConfig,
+        /// One copy for both strips, so neither saves over what the other just changed.
+        config: Rc<RefCell<TaskbarConfig>>,
+        card: card::Card,
         hovered: bool,
         tracking_mouse: bool,
         dragging: bool,
@@ -1003,52 +1079,86 @@ mod imp {
         scale: f64,
         data: TaskbarMetrics,
         mask_size: u32,
-        masks: [BrandMask; 3],
+        masks: [BrandMask; RING_ICONS.len()],
     }
 
     impl InnerState {
+        fn visible(&self) -> bool {
+            let cfg = self.config.borrow();
+            match self.strip {
+                Strip::Usage => cfg.enabled,
+                Strip::Battery => cfg.show_keyboard || cfg.show_mouse,
+            }
+        }
+
         fn active_items(&self) -> Vec<DisplayItem> {
+            match self.strip {
+                Strip::Usage => self.usage_items(),
+                Strip::Battery => self.battery_items(),
+            }
+        }
+
+        fn battery_items(&self) -> Vec<DisplayItem> {
+            let cfg = self.config.borrow();
+            [
+                (cfg.show_keyboard, 3, "键盘", self.data.keyboard),
+                (cfg.show_mouse, 4, "鼠标", self.data.mouse),
+            ]
+            .into_iter()
+            .filter(|(show, ..)| *show)
+            .map(|(_, brand_idx, short_label, pct)| DisplayItem::Quota {
+                brand_idx,
+                short_label,
+                pct,
+                brand_col_dark: RING_RGB[brand_idx].0,
+                brand_col_light: RING_RGB[brand_idx].1,
+            })
+            .collect()
+        }
+
+        fn usage_items(&self) -> Vec<DisplayItem> {
+            let cfg = self.config.borrow();
             let mut out = Vec::with_capacity(6);
-            if self.config.show_claude {
+            if cfg.show_claude {
                 out.push(DisplayItem::Quota {
                     brand_idx: 0,
                     short_label: "Claude",
                     pct: self.data.claude,
-                    brand_col_dark: (224, 139, 102),
-                    brand_col_light: (201, 104, 68),
+                    brand_col_dark: RING_RGB[0].0,
+                    brand_col_light: RING_RGB[0].1,
                 });
             }
-            if self.config.show_codex {
+            if cfg.show_codex {
                 out.push(DisplayItem::Quota {
                     brand_idx: 1,
                     short_label: "Codex",
                     pct: self.data.codex,
-                    brand_col_dark: (226, 232, 240),
-                    brand_col_light: (24, 30, 41),
+                    brand_col_dark: RING_RGB[1].0,
+                    brand_col_light: RING_RGB[1].1,
                 });
             }
-            if self.config.show_antigravity {
+            if cfg.show_antigravity {
                 out.push(DisplayItem::Quota {
                     brand_idx: 2,
                     short_label: "Agy",
                     pct: self.data.antigravity,
-                    brand_col_dark: (92, 155, 255),
-                    brand_col_light: (37, 99, 235),
+                    brand_col_dark: RING_RGB[2].0,
+                    brand_col_light: RING_RGB[2].1,
                 });
             }
-            if self.config.show_today_cost {
+            if cfg.show_today_cost {
                 out.push(DisplayItem::Stat {
                     label: "今日",
                     value: fmt_cny(self.data.today_cost_usd, self.usd_to_cny),
                 });
             }
-            if self.config.show_today_tokens {
+            if cfg.show_today_tokens {
                 out.push(DisplayItem::Stat {
                     label: "用量",
                     value: fmt_tok(self.data.today_tokens),
                 });
             }
-            if self.config.show_speed {
+            if cfg.show_speed {
                 let v = self
                     .data
                     .today_pure_tok_s
@@ -1063,7 +1173,7 @@ mod imp {
         }
 
         fn font_mult(&self) -> f32 {
-            match self.config.font_scale.as_str() {
+            match self.config.borrow().font_scale.as_str() {
                 "sm" => 0.88,
                 "lg" => 1.12,
                 _ => 1.0,
@@ -1073,7 +1183,7 @@ mod imp {
         fn compute_logical_width(&self) -> f64 {
             let items = self.active_items();
             let fm = self.font_mult() as f64;
-            if self.config.style == "compact" {
+            if self.config.borrow().style == "compact" {
                 let cols = items.len().div_ceil(2).max(1) as f64;
                 let col_w = 104.0 * fm.clamp(0.92, 1.12);
                 16.0 + cols * col_w + (cols - 1.0) * 10.0
@@ -1084,7 +1194,7 @@ mod imp {
                         total += 8.0;
                     }
                     total += match item {
-                        DisplayItem::Quota { .. } => 56.0 * fm.clamp(0.92, 1.12),
+                        DisplayItem::Quota { pct, .. } => ring_width(*pct) * fm.clamp(0.92, 1.12),
                         DisplayItem::Stat { .. } => 58.0 * fm.clamp(0.92, 1.12),
                     };
                 }
@@ -1096,11 +1206,7 @@ mod imp {
             let sz = icon_px.clamp(10, 48);
             if self.mask_size != sz {
                 self.mask_size = sz;
-                self.masks = [
-                    BrandMask::decode(BRAND_CLAUDE_PNG, sz),
-                    BrandMask::decode(BRAND_CODEX_PNG, sz),
-                    BrandMask::decode(BRAND_AG_PNG, sz),
-                ];
+                self.masks = RING_ICONS.map(|png| BrandMask::decode(png, sz));
             }
         }
 
@@ -1125,7 +1231,17 @@ mod imp {
             } else {
                 tray_w - (SECONDARY_CLOCK_W * self.scale).round() as i32
             };
-            strip_x(&self.config, free_right, self.scale, self.w, self.stand_in)
+            let cfg = self.config.borrow();
+            match self.strip {
+                Strip::Usage => strip_x(&cfg, free_right, self.scale, self.w, self.stand_in),
+                Strip::Battery => battery_x(
+                    cfg.battery_x.filter(|_| !self.stand_in),
+                    free_right,
+                    self.scale,
+                    self.w,
+                    self.other.filter(|o| o.0 == self.tray_hwnd).map(|o| (o.1, o.2)),
+                ),
+            }
         }
 
         /// Puts the strip into `tray` and takes on that taskbar's DPI and height.
@@ -1148,12 +1264,20 @@ mod imp {
         /// Returns whether the strip has a taskbar to live on.
         fn layout_and_reposition(&mut self) -> bool {
             let trays = trays();
-            let Some((tray, stand_in)) = home_tray(&trays, self.config.screen.as_deref()) else {
+            let home = {
+                let cfg = self.config.borrow();
+                match self.strip {
+                    Strip::Usage => cfg.screen.clone(),
+                    Strip::Battery => cfg.battery_screen.clone(),
+                }
+            };
+            let Some((tray, stand_in)) = home_tray(&trays, home.as_deref()) else {
                 return false;
             };
             // Windows destroys the strip together with its taskbar (display unplugged, Explorer restart).
             if unsafe { IsWindow(self.hwnd) } == 0 {
                 self.dragging = false;
+                self.close_card();
                 self.hovered = false;
                 self.tracking_mouse = false;
                 if !self.create_window() {
@@ -1165,7 +1289,7 @@ mod imp {
             let (x, _, _) = self.compute_bounds_and_x();
             self.x = x;
 
-            let flags = if self.config.enabled {
+            let flags = if self.visible() {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW
             } else {
                 SWP_NOACTIVATE
@@ -1209,16 +1333,28 @@ mod imp {
         }
 
         fn save_dragged_position(&mut self) {
-            self.config.anchor = "custom".to_string();
-            self.config.offset_x = 0;
-            self.config.custom_x = Some(self.x);
-            self.config.screen = Some(win_dock::screen_of_window(self.tray_hwnd).name);
+            let screen = Some(win_dock::screen_of_window(self.tray_hwnd).name);
+            {
+                let mut cfg = self.config.borrow_mut();
+                match self.strip {
+                    Strip::Usage => {
+                        cfg.anchor = "custom".to_string();
+                        cfg.offset_x = 0;
+                        cfg.custom_x = Some(self.x);
+                        cfg.screen = screen;
+                    }
+                    Strip::Battery => {
+                        cfg.battery_x = Some(self.x);
+                        cfg.battery_screen = screen;
+                    }
+                }
+            }
             self.stand_in = false;
             self.persist_config();
         }
 
         fn render(&mut self) {
-            if !self.config.enabled || self.hwnd == 0 || self.w <= 0 || self.h <= 0 {
+            if !self.visible() || self.hwnd == 0 || self.w <= 0 || self.h <= 0 {
                 return;
             }
             let w = self.w;
@@ -1226,9 +1362,9 @@ mod imp {
             let scale = self.scale as f32;
             let fm = self.font_mult();
             let light = is_light_taskbar();
-            let pal = ThemePalette::for_config(&self.config);
+            let pal = ThemePalette::for_config(&self.config.borrow());
             let items = self.active_items();
-            let icon_px = if self.config.style == "compact" {
+            let icon_px = if self.config.borrow().style == "compact" {
                 (10.5 * scale * fm).round().clamp(9.0, 22.0) as u32
             } else {
                 (12.0 * scale).round().max(10.0) as u32
@@ -1263,7 +1399,12 @@ mod imp {
                 }
                 let old_obj = SelectObject(mem_dc, dib);
                 let byte_len = (w * h * 4) as usize;
-                std::ptr::write_bytes(bits_ptr.cast::<u8>(), 0, byte_len);
+                // Clicks fall through fully transparent pixels, so the gaps get an invisible trace of black.
+                std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len)
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|px| *px = [0, 0, 0, 1]);
 
                 let mut gbmp: *mut c_void = null_mut();
                 let mut gfx: *mut c_void = null_mut();
@@ -1279,7 +1420,6 @@ mod imp {
                 {
                     let _ = GdipSetSmoothingMode(gfx, 4);
                     let _ = GdipSetPixelOffsetMode(gfx, 4);
-                    let _ = GdipSetTextRenderingHint(gfx, 3);
 
                     if self.hovered || self.dragging {
                         let pad_y = (4.0 * scale).round();
@@ -1310,50 +1450,13 @@ mod imp {
                         }
                     }
 
-                    let fam_name = wide("Segoe UI");
-                    let mut family: *mut c_void = null_mut();
-                    let _ = GdipCreateFontFamilyFromName(fam_name.as_ptr(), null_mut(), &mut family);
-                    let mut fmt_left: *mut c_void = null_mut();
-                    let mut fmt_right: *mut c_void = null_mut();
-                    let mut fmt_center: *mut c_void = null_mut();
-                    let _ = GdipCreateStringFormat(0, 0, &mut fmt_left);
-                    let _ = GdipCreateStringFormat(0, 0, &mut fmt_right);
-                    let _ = GdipCreateStringFormat(0, 0, &mut fmt_center);
-                    if !fmt_left.is_null() {
-                        let _ = GdipSetStringFormatAlign(fmt_left, 0);
-                        let _ = GdipSetStringFormatLineAlign(fmt_left, 1);
-                    }
-                    if !fmt_right.is_null() {
-                        let _ = GdipSetStringFormatAlign(fmt_right, 2);
-                        let _ = GdipSetStringFormatLineAlign(fmt_right, 1);
-                    }
-                    if !fmt_center.is_null() {
-                        let _ = GdipSetStringFormatAlign(fmt_center, 1);
-                        let _ = GdipSetStringFormatLineAlign(fmt_center, 1);
-                    }
-
                     let mut icon_draws: Vec<(usize, i32, i32, u8, u8, u8)> = Vec::new();
+                    let mut lines: Vec<text::Line> = Vec::new();
 
-                    if self.config.style == "compact" {
+                    if self.config.borrow().style == "compact" {
                         // 2-row compact telemetry columns
-                        let mut font_lbl: *mut c_void = null_mut();
-                        let mut font_val: *mut c_void = null_mut();
-                        if !family.is_null() {
-                            let _ = GdipCreateFont(
-                                family,
-                                11.2 * scale * fm,
-                                FONT_STYLE_REGULAR,
-                                UNIT_PIXEL,
-                                &mut font_lbl,
-                            );
-                            let _ = GdipCreateFont(
-                                family,
-                                11.4 * scale * fm,
-                                FONT_STYLE_BOLD,
-                                UNIT_PIXEL,
-                                &mut font_val,
-                            );
-                        }
+                        let face_lbl = text::Face { px: 11.2 * scale * fm, bold: false };
+                        let face_val = text::Face { px: 11.4 * scale * fm, bold: true };
 
                         let pad_x = 8.0 * scale;
                         let col_gap = 10.0 * scale;
@@ -1456,78 +1559,26 @@ mod imp {
                                 cx
                             };
 
-                            if !font_lbl.is_null() && !fmt_left.is_null() {
-                                let wlbl = wide(label);
-                                let lrc = RectF {
-                                    x: label_x,
-                                    y: ry,
-                                    w: (col_w - (label_x - cx) - 24.0 * scale).max(26.0),
-                                    h: row_h,
-                                };
-                                let mut br: *mut c_void = null_mut();
-                                if GdipCreateSolidFill(base_lbl, &mut br) == 0 {
-                                    let _ = GdipDrawString(
-                                        gfx,
-                                        wlbl.as_ptr(),
-                                        (wlbl.len() - 1) as i32,
-                                        font_lbl,
-                                        &lrc,
-                                        fmt_left,
-                                        br,
-                                    );
-                                    let _ = GdipDeleteBrush(br);
-                                }
-                            }
-                            if !font_val.is_null() && !fmt_right.is_null() {
-                                let wval = wide(&value);
-                                let vrc = RectF {
-                                    x: cx + col_w * 0.42,
-                                    y: ry,
-                                    w: col_w * 0.58,
-                                    h: row_h,
-                                };
-                                let mut br: *mut c_void = null_mut();
-                                if GdipCreateSolidFill(val_col, &mut br) == 0 {
-                                    let _ = GdipDrawString(
-                                        gfx,
-                                        wval.as_ptr(),
-                                        (wval.len() - 1) as i32,
-                                        font_val,
-                                        &vrc,
-                                        fmt_right,
-                                        br,
-                                    );
-                                    let _ = GdipDeleteBrush(br);
-                                }
-                            }
-                        }
-
-                        if !font_lbl.is_null() {
-                            let _ = GdipDeleteFont(font_lbl);
-                        }
-                        if !font_val.is_null() {
-                            let _ = GdipDeleteFont(font_val);
+                            let text_x = label_x + face_lbl.px / 6.0;
+                            lines.push(text::Line {
+                                text: label.to_string(),
+                                face: face_lbl,
+                                color: base_lbl,
+                                at: RectF { x: text_x, y: ry, w: col_w, h: row_h },
+                                align: text::Align::Left,
+                            });
+                            lines.push(text::Line {
+                                text: value,
+                                face: face_val,
+                                color: val_col,
+                                at: RectF { x: cx, y: ry, w: col_w - face_val.px / 6.0, h: row_h },
+                                align: text::Align::Right,
+                            });
                         }
                     } else {
                         // Brand-ring horizontal layout
-                        let mut font_pct: *mut c_void = null_mut();
-                        let mut font_sub: *mut c_void = null_mut();
-                        if !family.is_null() {
-                            let _ = GdipCreateFont(
-                                family,
-                                12.0 * scale * fm,
-                                FONT_STYLE_BOLD,
-                                UNIT_PIXEL,
-                                &mut font_pct,
-                            );
-                            let _ = GdipCreateFont(
-                                family,
-                                9.6 * scale * fm,
-                                FONT_STYLE_REGULAR,
-                                UNIT_PIXEL,
-                                &mut font_sub,
-                            );
-                        }
+                        let face_pct = text::Face { px: 12.0 * scale * fm, bold: true };
+                        let face_sub = text::Face { px: 9.6 * scale * fm, bold: false };
 
                         let pad_x = 8.0 * scale;
                         let gap_x = 8.0 * scale;
@@ -1542,7 +1593,6 @@ mod imp {
                         };
 
                         let mut cur_x = pad_x;
-                        let unit_w = 56.0 * scale * fm.clamp(0.92, 1.12);
                         let stat_w = 58.0 * scale * fm.clamp(0.92, 1.12);
 
                         for item in &items {
@@ -1554,6 +1604,8 @@ mod imp {
                                     brand_col_light,
                                     ..
                                 } => {
+                                    let unit_w =
+                                        ring_width(*pct) as f32 * scale * fm.clamp(0.92, 1.12);
                                     let rx = cur_x + 1.0 * scale;
                                     let mut tpen: *mut c_void = null_mut();
                                     if GdipCreatePen1(track_col, stroke, UNIT_PIXEL, &mut tpen) == 0
@@ -1644,33 +1696,17 @@ mod imp {
                                         *brand_idx, ic_x, ic_y, icon_rgb.0, icon_rgb.1, icon_rgb.2,
                                     ));
 
-                                    if !font_pct.is_null() && !fmt_left.is_null() {
-                                        let label = match pct {
+                                    let tx = rx + ring_d + 4.0 * scale + face_pct.px / 6.0;
+                                    lines.push(text::Line {
+                                        text: match pct {
                                             Some(p) => format!("{}%", p.round() as i32),
                                             None => "—".to_string(),
-                                        };
-                                        let wtxt = wide(&label);
-                                        let tx = rx + ring_d + 4.0 * scale;
-                                        let layout = RectF {
-                                            x: tx,
-                                            y: 0.0,
-                                            w: (cur_x + unit_w - tx + 6.0 * scale).max(24.0),
-                                            h: h as f32,
-                                        };
-                                        let mut tbr: *mut c_void = null_mut();
-                                        if GdipCreateSolidFill(text_col, &mut tbr) == 0 {
-                                            let _ = GdipDrawString(
-                                                gfx,
-                                                wtxt.as_ptr(),
-                                                (wtxt.len() - 1) as i32,
-                                                font_pct,
-                                                &layout,
-                                                fmt_left,
-                                                tbr,
-                                            );
-                                            let _ = GdipDeleteBrush(tbr);
-                                        }
-                                    }
+                                        },
+                                        face: face_pct,
+                                        color: text_col,
+                                        at: RectF { x: tx, y: 0.0, w: unit_w, h: h as f32 },
+                                        align: text::Align::Left,
+                                    });
                                     cur_x += unit_w + gap_x;
                                 }
                                 DisplayItem::Stat { label, value } => {
@@ -1679,77 +1715,29 @@ mod imp {
                                     let val_col =
                                         if light { pal.val_light } else { pal.val_dark };
                                     let top_h = (h as f32) * 0.42;
-                                    if !font_sub.is_null() && !fmt_center.is_null() {
-                                        let wlbl = wide(label);
-                                        let lrc = RectF {
-                                            x: cur_x,
-                                            y: 4.0 * scale,
-                                            w: stat_w,
-                                            h: top_h,
-                                        };
-                                        let mut br: *mut c_void = null_mut();
-                                        if GdipCreateSolidFill(lbl_col, &mut br) == 0 {
-                                            let _ = GdipDrawString(
-                                                gfx,
-                                                wlbl.as_ptr(),
-                                                (wlbl.len() - 1) as i32,
-                                                font_sub,
-                                                &lrc,
-                                                fmt_center,
-                                                br,
-                                            );
-                                            let _ = GdipDeleteBrush(br);
-                                        }
-                                    }
-                                    if !font_pct.is_null() && !fmt_center.is_null() {
-                                        let wval = wide(value);
-                                        let vrc = RectF {
-                                            x: cur_x,
-                                            y: top_h + 1.0 * scale,
-                                            w: stat_w,
-                                            h: (h as f32) - top_h - 4.0 * scale,
-                                        };
-                                        let mut br: *mut c_void = null_mut();
-                                        if GdipCreateSolidFill(val_col, &mut br) == 0 {
-                                            let _ = GdipDrawString(
-                                                gfx,
-                                                wval.as_ptr(),
-                                                (wval.len() - 1) as i32,
-                                                font_pct,
-                                                &vrc,
-                                                fmt_center,
-                                                br,
-                                            );
-                                            let _ = GdipDeleteBrush(br);
-                                        }
+                                    let (lbl_y, val_y) = (4.0 * scale, top_h + 1.0 * scale);
+                                    let val_h = (h as f32) - top_h - 4.0 * scale;
+                                    for (text, face, color, y, h) in [
+                                        (label.to_string(), face_sub, lbl_col, lbl_y, top_h),
+                                        (value.clone(), face_pct, val_col, val_y, val_h),
+                                    ] {
+                                        lines.push(text::Line {
+                                            text,
+                                            face,
+                                            color,
+                                            at: RectF { x: cur_x, y, w: stat_w, h },
+                                            align: text::Align::Center,
+                                        });
                                     }
                                     cur_x += stat_w + gap_x;
                                 }
                             }
                         }
-
-                        if !font_pct.is_null() {
-                            let _ = GdipDeleteFont(font_pct);
-                        }
-                        if !font_sub.is_null() {
-                            let _ = GdipDeleteFont(font_sub);
-                        }
                     }
 
-                    if !fmt_left.is_null() {
-                        let _ = GdipDeleteStringFormat(fmt_left);
-                    }
-                    if !fmt_right.is_null() {
-                        let _ = GdipDeleteStringFormat(fmt_right);
-                    }
-                    if !fmt_center.is_null() {
-                        let _ = GdipDeleteStringFormat(fmt_center);
-                    }
-                    if !family.is_null() {
-                        let _ = GdipDeleteFontFamily(family);
-                    }
                     let _ = GdipDeleteGraphics(gfx);
                     let _ = GdipDisposeImage(gbmp);
+                    let _ = text::draw(mem_dc, (w, h), |f| lines.iter().try_for_each(|l| f.line(l)));
 
                     if !icon_draws.is_empty() {
                         let slice = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len);
@@ -1807,11 +1795,41 @@ mod imp {
             }
         }
 
-        fn persist_config(&self) {
-            if let Ok(conn) = db::open_db(&self.db_path) {
-                let _ = self.config.save(&conn);
+        /// Opens the card with the details behind this strip, or brings an open one up to date.
+        fn open_card(&mut self) {
+            let Ok(conn) = db::open_db(&self.db_path) else {
+                return;
+            };
+            let now = chrono::Local::now();
+            let groups = {
+                let cfg = self.config.borrow();
+                match self.strip {
+                    Strip::Usage => details::usage(&cfg, &db::load_limits(&conn), &now),
+                    Strip::Battery => details::battery(&cfg, &crate::peripherals::load(&conn), &now),
+                }
+            };
+            if groups.is_empty() {
+                return;
             }
-            (self.callbacks.on_config_changed)(self.config.clone());
+            self.card.show(self.hwnd, &groups, self.scale);
+        }
+
+        fn close_card(&mut self) {
+            let hwnd = self.hwnd;
+            unsafe {
+                let _ = KillTimer(hwnd, HOVER_TIMER);
+            }
+            self.card.hide(move |run| unsafe {
+                let _ = PostMessageW(hwnd, WM_CARD_GONE, run as usize, 0);
+            });
+        }
+
+        fn persist_config(&self) {
+            let cfg = self.config.borrow().clone();
+            if let Ok(conn) = db::open_db(&self.db_path) {
+                let _ = cfg.save(&conn);
+            }
+            (self.callbacks.on_config_changed)(cfg);
         }
 
         fn show_context_menu(&mut self) {
@@ -1822,21 +1840,27 @@ mod imp {
                 }
                 let s_show = wide("打开主窗口 / 设置");
                 let s_ref = wide("立即刷新额度");
-                let s_style = wide(if self.config.style == "compact" {
+                let s_style = wide(if self.config.borrow().style == "compact" {
                     "切回图标圆环样式"
                 } else {
                     "切为双行紧凑样式"
                 });
                 let s_dock = wide("显示/隐藏边缘条");
                 let s_reset = wide("恢复默认位置");
-                let s_hide = wide("隐藏任务栏显示");
+                let usage = self.strip == Strip::Usage;
+                let s_hide = wide(if usage { "隐藏任务栏显示" } else { "隐藏电量显示" });
                 let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW as usize, s_show.as_ptr());
-                let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, s_ref.as_ptr());
+                if usage {
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, s_ref.as_ptr());
+                }
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_STYLE as usize, s_style.as_ptr());
-                let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_DOCK as usize, s_dock.as_ptr());
+                if usage {
+                    let _ =
+                        AppendMenuW(menu, MF_STRING, CMD_TOGGLE_STYLE as usize, s_style.as_ptr());
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_DOCK as usize, s_dock.as_ptr());
+                }
                 let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POS as usize, s_reset.as_ptr());
-                let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_TASKBAR as usize, s_hide.as_ptr());
+                let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_STRIP as usize, s_hide.as_ptr());
 
                 let mut pt = Point::default();
                 let _ = GetCursorPos(&mut pt);
@@ -1859,26 +1883,41 @@ mod imp {
                     CMD_SHOW => (self.callbacks.on_show)(),
                     CMD_REFRESH => (self.callbacks.on_refresh)(),
                     CMD_TOGGLE_STYLE => {
-                        self.config.style = if self.config.style == "compact" {
-                            "rings".to_string()
-                        } else {
-                            "compact".to_string()
-                        };
+                        {
+                            let mut cfg = self.config.borrow_mut();
+                            let next = if cfg.style == "compact" { "rings" } else { "compact" };
+                            cfg.style = next.to_string();
+                        }
                         self.persist_config();
                         self.layout_and_reposition();
                         self.render();
                     }
                     CMD_TOGGLE_DOCK => (self.callbacks.on_toggle_dock)(),
                     CMD_RESET_POS => {
-                        self.config.anchor = "right".to_string();
-                        self.config.offset_x = 0;
-                        self.config.custom_x = None;
+                        {
+                            let mut cfg = self.config.borrow_mut();
+                            if usage {
+                                cfg.anchor = "right".to_string();
+                                cfg.offset_x = 0;
+                                cfg.custom_x = None;
+                            } else {
+                                cfg.battery_x = None;
+                            }
+                        }
                         self.persist_config();
                         self.layout_and_reposition();
                         self.render();
                     }
-                    CMD_HIDE_TASKBAR => {
-                        self.config.enabled = false;
+                    CMD_HIDE_STRIP => {
+                        {
+                            let mut cfg = self.config.borrow_mut();
+                            if usage {
+                                cfg.enabled = false;
+                            } else {
+                                cfg.show_keyboard = false;
+                                cfg.show_mouse = false;
+                            }
+                        }
                         self.persist_config();
                         let _ = ShowWindow(self.hwnd, SW_HIDE);
                     }
@@ -1889,6 +1928,38 @@ mod imp {
     }
 
     impl InnerState {
+        /// Taskbar, x and width while on screen.
+        fn occupied(&self) -> Option<(isize, i32, i32)> {
+            let shown = self.visible() && unsafe { IsWindow(self.hwnd) } != 0;
+            shown.then_some((self.tray_hwnd, self.x, self.w))
+        }
+
+        /// Repaints when asked to, or when the strip moved, changed size or had to be recreated.
+        fn refresh(&mut self, repaint: bool) {
+            let alive = unsafe { IsWindow(self.hwnd) } != 0;
+            if !self.visible() {
+                self.close_card();
+                if alive {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                }
+                return;
+            }
+            if BUSY.load(Ordering::SeqCst) || (alive && self.dragging) {
+                return;
+            }
+            let before = (self.hwnd, self.tray_hwnd, self.x, self.w, self.h);
+            if self.layout_and_reposition()
+                && (repaint || before != (self.hwnd, self.tray_hwnd, self.x, self.w, self.h))
+            {
+                self.render();
+            }
+            if self.card.is_open() {
+                self.open_card();
+            }
+        }
+
         /// The window keeps a pointer to this state, which stays boxed inside `TaskbarWidget`.
         fn create_window(&mut self) -> bool {
             let cls_name = wide("TokenLiteTaskbarMonitor");
@@ -1944,6 +2015,7 @@ mod imp {
                 }
                 if !st.hovered {
                     st.hovered = true;
+                    let _ = SetTimer(hwnd, HOVER_TIMER, HOVER_MS, null());
                     st.render();
                 }
                 if st.dragging {
@@ -1953,8 +2025,22 @@ mod imp {
                 }
                 0
             }
+            WM_TIMER if wparam == HOVER_TIMER => {
+                let _ = KillTimer(hwnd, HOVER_TIMER);
+                if st.hovered && !st.dragging {
+                    st.open_card();
+                }
+                0
+            }
+            WM_CARD_GONE => {
+                st.card.finish_hide(wparam as u64);
+                0
+            }
+            // Keeps the window in use active, so it still has the focus once the main window is gone.
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
             WM_MOUSELEAVE => {
                 st.tracking_mouse = false;
+                st.close_card();
                 if st.hovered {
                     st.hovered = false;
                     st.render();
@@ -1962,6 +2048,7 @@ mod imp {
                 0
             }
             WM_LBUTTONDOWN => {
+                st.close_card();
                 let mut pt = Point::default();
                 let _ = GetCursorPos(&mut pt);
                 st.dragging = true;
@@ -1981,7 +2068,7 @@ mod imp {
                     if moved {
                         st.save_dragged_position();
                     } else {
-                        (st.callbacks.on_show)();
+                        (st.callbacks.on_toggle_main)();
                     }
                 }
                 0
@@ -1998,6 +2085,7 @@ mod imp {
                 0
             }
             WM_RBUTTONUP => {
+                st.close_card();
                 st.show_context_menu();
                 0
             }
@@ -2005,9 +2093,11 @@ mod imp {
         }
     }
 
+    /// The two strips, usage first. Boxed: each window keeps a pointer to its own state.
     pub struct TaskbarWidget {
         gdip_token: usize,
-        state: Box<InnerState>,
+        config: Rc<RefCell<TaskbarConfig>>,
+        strips: [Box<InnerState>; 2],
     }
 
     impl TaskbarWidget {
@@ -2048,58 +2138,55 @@ mod imp {
                 };
                 let _ = RegisterClassExW(&wc);
 
-                let mut state = Box::new(InnerState {
-                    hwnd: 0,
-                    tray_hwnd: 0,
-                    stand_in: false,
-                    db_path: db_path.to_path_buf(),
-                    usd_to_cny,
-                    callbacks,
-                    config: initial_config.sanitized(),
-                    hovered: false,
-                    tracking_mouse: false,
-                    dragging: false,
-                    drag_moved: false,
-                    drag_start_cursor_x: 0,
-                    grab: 0.0,
-                    x: 0,
-                    w: 200,
-                    h: 48,
-                    scale: 1.0,
-                    data: initial_data,
-                    mask_size: 0,
-                    masks: [
-                        BrandMask::decode(BRAND_CLAUDE_PNG, 16),
-                        BrandMask::decode(BRAND_CODEX_PNG, 16),
-                        BrandMask::decode(BRAND_AG_PNG, 16),
-                    ],
+                let config = Rc::new(RefCell::new(initial_config.sanitized()));
+                let strips = [Strip::Usage, Strip::Battery].map(|strip| {
+                    Box::new(InnerState {
+                        strip,
+                        other: None,
+                        hwnd: 0,
+                        tray_hwnd: 0,
+                        stand_in: false,
+                        db_path: db_path.to_path_buf(),
+                        usd_to_cny,
+                        callbacks: callbacks.clone(),
+                        config: config.clone(),
+                        card: card::Card::new(),
+                        hovered: false,
+                        tracking_mouse: false,
+                        dragging: false,
+                        drag_moved: false,
+                        drag_start_cursor_x: 0,
+                        grab: 0.0,
+                        x: 0,
+                        w: 200,
+                        h: 48,
+                        scale: 1.0,
+                        data: initial_data,
+                        mask_size: 0,
+                        masks: RING_ICONS.map(|png| BrandMask::decode(png, 16)),
+                    })
                 });
 
-                if state.layout_and_reposition() {
-                    state.render();
-                }
-
-                Some(Self {
+                let mut widget = Self {
                     gdip_token: token,
-                    state,
-                })
+                    config,
+                    strips,
+                };
+                widget.refresh(true);
+                Some(widget)
             }
         }
 
         pub fn apply_config(&mut self, cfg: TaskbarConfig) {
-            self.state.config = cfg.sanitized();
-            if self.state.config.enabled {
-                self.refresh(true);
-            } else {
-                unsafe {
-                    let _ = ShowWindow(self.state.hwnd, SW_HIDE);
-                }
-            }
+            *self.config.borrow_mut() = cfg.sanitized();
+            self.refresh(true);
         }
 
         pub fn update_data(&mut self, data: TaskbarMetrics) {
-            let changed = self.state.data != data;
-            self.state.data = data;
+            let changed = self.strips[0].data != data;
+            for st in &mut self.strips {
+                st.data = data;
+            }
             self.refresh(changed);
         }
 
@@ -2107,28 +2194,28 @@ mod imp {
             self.refresh(false);
         }
 
-        /// Repaints when asked to, or when the strip moved, changed size or had to be recreated.
+        /// After one strip was dragged or changed from its menu, brings the other one in line.
+        pub fn config_changed(&mut self) {
+            self.refresh(true);
+        }
+
         fn refresh(&mut self, repaint: bool) {
-            let st = &mut self.state;
-            let alive = unsafe { IsWindow(st.hwnd) } != 0;
-            if !st.config.enabled || BUSY.load(Ordering::SeqCst) || (alive && st.dragging) {
-                return;
-            }
-            let before = (st.hwnd, st.tray_hwnd, st.x, st.w, st.h);
-            if st.layout_and_reposition()
-                && (repaint || before != (st.hwnd, st.tray_hwnd, st.x, st.w, st.h))
-            {
-                st.render();
-            }
+            let [usage, battery] = &mut self.strips;
+            usage.refresh(repaint);
+            battery.other = usage.occupied();
+            battery.refresh(repaint);
         }
     }
 
     impl Drop for TaskbarWidget {
         fn drop(&mut self) {
             unsafe {
-                if IsWindow(self.state.hwnd) != 0 {
-                    let _ = SetWindowLongPtrW(self.state.hwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(self.state.hwnd);
+                for st in &mut self.strips {
+                    st.card.destroy();
+                    if IsWindow(st.hwnd) != 0 {
+                        let _ = SetWindowLongPtrW(st.hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(st.hwnd);
+                    }
                 }
                 if self.gdip_token != 0 {
                     GdiplusShutdown(self.gdip_token);
@@ -2143,7 +2230,7 @@ pub use imp::{TaskbarCallbacks, TaskbarMetrics, TaskbarWidget};
 
 #[cfg(test)]
 mod tests {
-    use super::{home_tray, pick_provider_quota, strip_x, TaskbarConfig, Tray};
+    use super::{battery_x, home_tray, pick_provider_quota, strip_x, TaskbarConfig, Tray};
     use crate::db::{LimitWindow, ProviderLimits};
     use serde_json::json;
 
@@ -2342,6 +2429,49 @@ mod tests {
             }],
         };
         assert_eq!(pick_provider_quota(&codex_weekly_only, "five_hour"), Some(6.0));
+
+        // Fable used up: the rest of the plan still works, so the ring must not say 0 %.
+        let window = |label: &str, remaining_pct: f64| LimitWindow {
+            label: label.into(),
+            remaining_pct,
+            used_pct: 100.0 - remaining_pct,
+            reset_at_ms: None,
+        };
+        let claude = ProviderLimits {
+            provider: "claude".into(),
+            windows: vec![window("7 天窗口", 79.0), window("Fable · 7 天", 0.0)],
+            ..codex_weekly_only
+        };
+        for mode in ["weekly", "five_hour", "min"] {
+            assert_eq!(pick_provider_quota(&claude, mode), Some(79.0), "{mode}");
+        }
+    }
+
+    #[test]
+    fn battery_strip_sits_by_the_clock_clear_of_the_usage_strip() {
+        // Tray begins at 2000, the strip is 200 wide, 10 px of padding.
+        assert_eq!(battery_x(None, 2000, 1.0, 200, None), (1790, 10, 1790));
+        assert_eq!(battery_x(None, 2000, 1.0, 200, Some((400, 300))).0, 1790, "out of the way");
+        assert_eq!(battery_x(None, 2000, 1.0, 200, Some((1690, 300))).0, 1480, "steps left of it");
+        assert_eq!(battery_x(None, 2000, 1.0, 200, Some((1490, 300))).0, 1790, "only touching");
+        assert_eq!(battery_x(None, 2000, 1.0, 200, Some((1491, 300))).0, 1281, "1 px of overlap");
+        // Dropped somewhere: stays there, even on top of the other strip, but inside the taskbar.
+        assert_eq!(battery_x(Some(1700), 2000, 1.0, 200, Some((1690, 300))).0, 1700);
+        assert_eq!(battery_x(Some(5000), 2000, 1.0, 200, None).0, 1790);
+        assert_eq!(battery_x(None, 300, 1.0, 200, Some((20, 250))).0, 10, "no room to step aside");
+    }
+
+    #[test]
+    fn strips_keep_their_own_place_and_switch() {
+        let mut cfg: TaskbarConfig =
+            serde_json::from_str(r#"{"custom_x":425,"anchor":"custom","show_mouse":true}"#).unwrap();
+        assert_eq!((cfg.battery_x, cfg.battery_screen.as_deref()), (None, None), "older config");
+        cfg.apply_patch(&serde_json::json!({ "battery_x": 900 }));
+        assert_eq!((cfg.custom_x, cfg.battery_x), (Some(425), Some(900)));
+        cfg.apply_patch(&serde_json::json!({ "enabled": false }));
+        assert!(cfg.show_mouse, "hiding the usage strip leaves the battery strip");
+        cfg.apply_patch(&serde_json::json!({ "battery_x": null, "show_mouse": false }));
+        assert_eq!((cfg.custom_x, cfg.battery_x, cfg.enabled), (Some(425), None, false));
     }
 
     #[test]
@@ -2351,6 +2481,7 @@ mod tests {
             today_tokens: 12_500_000,
             today_pure_tok_s: Some(218.4),
             quota_window: "weekly".to_string(),
+            peripherals: Vec::new(),
             limits: vec![
                 ProviderLimits {
                     provider: "codex".into(),
